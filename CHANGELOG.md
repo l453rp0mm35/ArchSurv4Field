@@ -30,6 +30,7 @@ All notable changes to AS4Field are listed here. The format follows [Keep a Chan
 - **A simpler window.** The tabs hold groups that open and close with a click; a closed one says what is set. Explanations are behind **?**, rarely needed commands behind **⋯**. What the plan shows is in one menu of the toolbar. **Measure** stays in sight on every window size.
 - **One pop-up for every point,** from the plan and from the table, with a switch **Edit** for ID, coordinates, height and code; the table goes to its row. Lines and polygons have the same one, with highest and lowest point, length and area.
 - **New points on a line** in edit mode: a **+** shows where, a click or a drag puts one there. It works in 3D too, and in point lists and text files.
+- **3D view:** it draws the area the plan showed, with a slider for the distance, and stays smooth when other data lie far away. The two ends of the colour scale can be moved, what lies beyond them turns grey. The colours of the plan can be used instead.
 - **The reflector height on the instrument counts.** AS4Field takes it over from the measurement or asks for it. Before, points computed from a station of AS4Field always got the one typed there.
 - The card of the last measurement shows the station in use. A station from an earlier start or another survey file is asked about before recording. After **Set station** the next one starts with readings of its own, and a name is suggested.
 - The points chosen for a new station have their names in the plan.
@@ -54,6 +55,7 @@ All notable changes to AS4Field are listed here. The format follows [Keep a Chan
 - A point could not be added to a line if its point IDs were used twice in the file.
 - Web data: the address of a file without an extension ended with an error.
 - The 3D button and others were cut off on low screens.
+- 3D: flying and turning stuttered as soon as data far away came into view, and lines that passed the camera vanished.
 
 ## [0.9.4-beta] - 2026-12-14
 

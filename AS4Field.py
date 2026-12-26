@@ -11195,11 +11195,17 @@ tr.sel td{background:var(--accent-soft)!important}
 .keys kbd{font-family:var(--mono);font-size:12px;background:var(--bg);border:1px solid var(--line);border-bottom-width:2px;border-radius:6px;padding:1px 6px;white-space:nowrap}
 
 /* 3D */
-.leg3d{position:absolute;right:60px;top:12px;z-index:3;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);padding:9px 10px 10px;display:flex;flex-direction:column;gap:8px;width:172px;font-size:12px;color:var(--muted)}
-.leg3d .ramp{height:9px;border-radius:5px;background:linear-gradient(90deg,#2c7bb6,#00a6ca,#00ccbc,#90eb9d,#ffff8c,#f9d057,#f29e2e,#e76818,#d7191c)}
-.leg3d .rl{display:flex;justify-content:space-between;font-family:var(--mono);font-size:11.5px;margin-top:2px}
-.tight .leg3d{top:auto;right:auto;left:8px;bottom:48px;z-index:2}
-.exr{display:flex;align-items:center;gap:6px;white-space:nowrap}.exr input{min-width:0;flex:1}
+.leg3d{position:absolute;right:60px;top:12px;z-index:3;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);padding:9px 10px 10px;display:flex;flex-direction:column;gap:8px;width:204px;font-size:12px;color:var(--muted)}
+.leg3d .ramp{height:9px;margin:4px 6px 0;border-radius:5px;background:var(--line);position:relative}
+.ramp .in{position:absolute;top:0;bottom:0;background:linear-gradient(90deg,#2c7bb6,#00a6ca,#00ccbc,#90eb9d,#ffff8c,#f9d057,#f29e2e,#e76818,#d7191c)}
+.ramp .rh{position:absolute;top:-4px;width:9px;height:17px;margin-left:-4.5px;border-radius:4px;background:var(--panel);border:2px solid var(--text);cursor:ew-resize;touch-action:none}
+.ramp .rh::after{content:"";position:absolute;inset:-9px -8px}.ramp .rh:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.leg3d .rl{display:flex;justify-content:space-between;align-items:center;gap:4px;margin-top:6px}
+.leg3d .rl input{flex:0 0 62px;width:62px;min-width:0;min-height:0;height:22px;padding:0 4px;font-family:var(--mono);font-size:11.5px;border-radius:6px}.leg3d .rl input:last-child{text-align:right}.leg3d .rl .ghost{visibility:hidden}
+#more3{display:none}
+.tight .leg3d{top:auto;right:112px;bottom:8px;z-index:6}.tight #more3{display:block}
+.tight .leg3d:not(.open){width:auto;padding:4px}.tight .leg3d:not(.open)>:not(#more3){display:none}
+.exr{display:flex;align-items:center;gap:6px;white-space:nowrap}.exr input{min-width:0;flex:1}.exr>span{width:52px}.exr b{width:44px}
 .iconbtn.txt{font-weight:750;font-size:12.5px}
 @media (max-width:760px){.side{position:absolute;z-index:8;top:54px;bottom:0;width:min(360px,92vw);box-shadow:var(--shadow)}.layout.noside .side{display:none}.last{width:calc(100% - 70px)}.pid{font-size:24px}.proj span{display:none}.layout.picking .side{display:none}}
 /* small screens in the field (e.g. 1024 x 768, or a larger one scaled to 125-150 %) */
@@ -11566,8 +11572,11 @@ tr.sel td{background:var(--accent-soft)!important}
     <div class="coord"><div class="chipbox scale" id="scale"><span id="scaleTxt"></span><i id="scaleBar"></i></div><div class="chipbox mono" id="cursor"></div></div>
     <div class="attr" id="attr"></div>
     <div class="leg3d hidden" id="leg3d">
-      <div title="Colours from 2 % to 98 % of all heights; higher and lower points take the end colours. Pink: no height, drawn on the floor."><div class="ramp"></div><div class="rl"><span id="zLo"></span><span id="zHi"></span></div></div>
-      <label class="exr" title="Vertical exaggeration">Heights <b id="exTxt">1×</b><input type="range" id="exRange" min="1" max="20" step="1" value="1"></label>
+      <button class="mini" id="more3">3D view…</button>
+      <div class="seg" id="col3Seg"><button data-v="z" class="on" title="Colours show the heights. Pink: no height, drawn on the floor">By height</button><button data-v="plan" title="The colours of the plan">As in plan</button></div>
+      <div id="rampBox" title="Drag the ends or type the heights: what is lower or higher turns grey. Auto: 2 % to 98 % of all heights, the rest takes the end colours"><div class="ramp" id="ramp"><i class="in" id="rampIn"></i><i class="rh" id="rhLo" tabindex="0" role="slider" aria-label="Lowest colour"></i><i class="rh" id="rhHi" tabindex="0" role="slider" aria-label="Highest colour"></i></div><div class="rl"><input id="zLo" inputmode="decimal" aria-label="Height of the first colour"><button class="mini" id="zAuto">Auto</button><input id="zHi" inputmode="decimal" aria-label="Height of the last colour"></div></div>
+      <label class="exr" title="Vertical exaggeration"><span>Heights</span><b id="exTxt">1×</b><input type="range" id="exRange" min="1" max="20" step="1" value="1"></label>
+      <label class="exr" title="How far things are drawn. It starts with what the plan showed (double-click: back to that); right end: everything"><span>Distance</span><b id="arTxt"></b><input type="range" id="arRange" min="0" max="100" step="0.5"></label>
       <div class="seg" id="flySeg"><button data-v="orbit" class="on" title="Drag: turn · right button or Shift + drag: move · wheel: zoom">Orbit</button><button data-v="fly" title="W A S D: fly · Q / E: up and down · Shift: faster · drag: look around · wheel: speed">Fly</button></div>
     </div>
   </div>
@@ -12619,6 +12628,7 @@ async function prepareLayers() {
   for (const id of Object.keys(PREP)) if (!LAYERS.find(l => l.id === id)) delete PREP[id];
   renderLayers();
   if (fitLayersWhenLoaded) { const bb = unionBounds(fitLayersWhenLoaded.map(id => PREP[id] && PREP[id].bounds)); if (bb) fit(bb); fitLayersWhenLoaded = null; }
+  if (M3.on) renderArea();
   draw();
 }
 async function prepLayer(L, D, key) {
@@ -13122,8 +13132,11 @@ function drawWmsLayer(L) {
 
 /* ======================= 3D view: heights at a glance ======================= */
 const M3 = {on: false, yaw: 0.5, pitch: 0.6, dist: 60, t: [0, 0, 0], ex: 1, O: [0, 0], z0: 0, z1: 1, fov: 45 * Math.PI / 180,
-  fly: false, eye: [0, 0, 0], speed: 0, w: 20};
+  fly: false, eye: [0, 0, 0], speed: 0, w: 20,
+  view: null, k: 1, area: null,       // what the plan showed; k times that is drawn (Infinity: everything): area
+  c0: 0, c1: 1, own: false, zz: [0, 1]};     // heights of the first and last colour; own: chosen by hand; zz: lowest and highest
 const RAMP = ["#2c7bb6", "#00a6ca", "#00ccbc", "#90eb9d", "#ffff8c", "#f9d057", "#f29e2e", "#e76818", "#d7191c"], NOZ = "#e0218a";
+const RAMPS = Array.from({length: 33}, (_, i) => { const t = i / 32 * (RAMP.length - 1), k = Math.min(RAMP.length - 2, Math.floor(t)), h = (c, j) => parseInt(c.substr(j, 2), 16); return "#" + [1, 3, 5].map(j => Math.round(h(RAMP[k], j) + (t - k) * (h(RAMP[k + 1], j) - h(RAMP[k], j))).toString(16).padStart(2, "0")).join(""); });
 const hasZ = (z) => z !== null && z !== undefined && z === z && z !== 0;
 // height range for the colours: 2 % to 98 % of all heights, so that a single
 // far-off point (a station, a control point) does not flatten everything else
@@ -13141,12 +13154,12 @@ function heightRange(box) {
       if (zs.length > 60000) break;
     }
   }
-  if (!zs.length) return box ? heightRange(null) : [0, 1];
+  if (!zs.length) return box ? heightRange(null) : [0, 1, 0, 1];
   zs.sort((a, b) => a - b);
   let lo = zs[Math.floor(zs.length * 0.02)], hi = zs[Math.min(zs.length - 1, Math.floor(zs.length * 0.98))];
   if (hi - lo < 0.05) { lo = zs[0]; hi = zs[zs.length - 1]; }
   if (hi - lo < 0.01) hi = lo + 0.01;
-  return [lo, hi];
+  return [lo, hi, Math.max(zs[0], lo - 3 * (hi - lo)), Math.min(zs[zs.length - 1], hi + 3 * (hi - lo))];
 }
 // the 3D view starts on what the plan shows (two excavations 40 km apart: only the one in view);
 // b: an area to show instead (whole survey)
@@ -13165,6 +13178,8 @@ function contentIn(v) {
   return x0 <= x1 ? [x0, y0, x1, y1] : null;
 }
 function reset3d(b) {
+  const pad = b && 0.1 * Math.max(b[2] - b[0], b[3] - b[1], 2);
+  M3.view = b ? [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad] : viewBox();
   if (!b) {
     // what is drawn inside the 2D view, with a margin - the 2D centre stays the 3D centre
     const v = viewBox(), cb = contentIn(v);
@@ -13176,17 +13191,46 @@ function reset3d(b) {
       b = [cx - hx, cy - hy, cx + hx, cy + hy];
     } else b = v;
   }
-  M3.box = b;
-  const [lo, hi] = heightRange(b);
-  M3.z0 = lo; M3.z1 = hi;
+  const [lo, hi, z0, z1] = heightRange(b);
+  M3.z0 = lo; M3.zz = [z0, z1, lo, hi];
+  if (!M3.own || M3.c1 < z0 || M3.c0 > z1) { M3.own = false; M3.c0 = lo; M3.c1 = hi; }
   M3.O = [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2];
   const w = Math.max(b[2] - b[0], b[3] - b[1], 2);
   M3.t = [0, 0, (hi - lo) * M3.ex / 2];
   M3.dist = Math.max(w, (hi - lo) * M3.ex) / (2 * Math.tan(M3.fov / 2)) * 1.25;
   M3.yaw = 0.5; M3.pitch = 0.6; M3.w = w;
   if (M3.fly) flyMode(false);
-  $("zLo").textContent = lo.toFixed(2); $("zHi").textContent = hi.toFixed(2);
+  setArea(1); renderRamp();
 }
+// how far things are drawn: k times what the plan showed
+function setArea(k) {
+  const v = M3.view, cx = (v[0] + v[2]) / 2, cy = (v[1] + v[3]) / 2, hx = (v[2] - v[0]) / 2, hy = (v[3] - v[1]) / 2;
+  M3.k = k; M3.area = k === Infinity ? null : [cx - hx * k, cy - hy * k, cx + hx * k, cy + hy * k]; renderArea();
+}
+const in3 = (x, y) => !M3.area || (x >= M3.area[0] && x <= M3.area[2] && y >= M3.area[1] && y <= M3.area[3]);
+function show3(x, y) {     // a point just measured or chosen is always drawn: the area grows as far as it takes
+  if (!M3.on || in3(x, y)) return;
+  const v = M3.view; setArea(1.05 * Math.max(Math.abs(2 * x - v[0] - v[2]) / (v[2] - v[0]), Math.abs(2 * y - v[1] - v[3]) / (v[3] - v[1])));
+}
+function areaMax() {     // times the view until everything is in
+  const b = unionBounds([PLAN.bounds].concat(LAYERS.filter(l => l.on).map(l => PREP[l.id] && PREP[l.id].bounds))), v = M3.view; if (!b) return 4;
+  const f = i => Math.max(Math.abs(2 * b[i] - v[i] - v[i + 2]), Math.abs(2 * b[i + 2] - v[i] - v[i + 2])) / (v[i + 2] - v[i]);
+  return Math.max(4, f(0), f(1));
+}
+function renderArea() {     // slider: 0.25 to all in equal factors, 100 = everything
+  if (!M3.on) return;
+  const w = Math.max(M3.view[2] - M3.view[0], M3.view[3] - M3.view[1]) * M3.k; $("arRange").value = M3.k === Infinity ? 100 : Math.min(99, 99 * Math.log(M3.k * 4) / Math.log(areaMax() * 4));
+  $("arTxt").textContent = M3.k === Infinity ? "all" : w >= 1000 ? (w / 1000).toFixed(w < 10000 ? 1 : 0) + " km" : w.toFixed(w < 10 ? 1 : 0) + " m";
+}
+function renderRamp() {
+  const z = UI.col3 !== "plan", [a, b] = rampEnds(), p = v => Math.max(0, Math.min(100, (v - a) / (b - a) * 100)), l = p(M3.c0), h = p(M3.c1);
+  $("col3Seg").querySelectorAll("button").forEach(q => q.classList.toggle("on", (q.dataset.v === "z") === z)); $("rampBox").classList.toggle("hidden", !z);
+  $("rampIn").style.left = l + "%"; $("rampIn").style.width = Math.max(h - l, 1) + "%"; $("rhLo").style.left = l + "%"; $("rhHi").style.left = h + "%";
+  for (const [id, v] of [["zLo", M3.c0], ["zHi", M3.c1]]) if (document.activeElement !== $(id)) $(id).value = v.toFixed(2);
+  $("zAuto").classList.toggle("ghost", !M3.own);
+}
+const rampEnds = () => [Math.min(M3.zz[0], M3.c0), Math.max(M3.zz[1], M3.c1)];
+function setRamp(lo, hi) { M3.own = true; M3.c0 = lo; M3.c1 = hi; renderRamp(); draw(); }
 function camera() {
   if (M3.fly) {    // flying: the camera stands at eye and looks along yaw/pitch
     const cp = Math.cos(M3.pitch), f = [-cp * Math.sin(M3.yaw), cp * Math.cos(M3.yaw), -Math.sin(M3.pitch)];
@@ -13209,63 +13253,92 @@ function p3(x, y, z) {
   if (d < 0.05) return null;
   return [W / 2 + c.foc * (vx * c.r[0] + vy * c.r[1] + vz * c.r[2]) / d, H / 2 - c.foc * (vx * c.u[0] + vy * c.u[1] + vz * c.u[2]) / d, d];
 }
-function zBin(z) { return Math.max(0, Math.min(RAMP.length - 1, Math.round((z - M3.z0) / (M3.z1 - M3.z0) * (RAMP.length - 1)))); }
+const zOut = (z) => M3.own && (z < M3.c0 - 5e-4 || z > M3.c1 + 5e-4);     // outside a range chosen by hand: grey
+const zCol = (z) => RAMPS[Math.max(0, Math.min(32, Math.round((z - M3.c0) / (M3.c1 - M3.c0) * 32)))];
 function render3d() {
   const C = colors();
   CAM = camera();
-  const bins = RAMP.map(() => new Path2D()), noz = new Path2D(), dots = RAMP.map(() => []), nodots = [];
-  const seg = (x1, y1, z1, x2, y2, z2) => {
-    const a = p3(x1, y1, z1), b = p3(x2, y2, z2); if (!a || !b) return;
-    const ok = hasZ(z1) && hasZ(z2), P = ok ? bins[zBin((z1 + z2) / 2)] : noz;
-    P.moveTo(a[0], a[1]); P.lineTo(b[0], b[1]);
+  const plan = UI.col3 === "plan", A = M3.area, O = M3.O, e = CAM.eye, f = CAM.f, rr = CAM.r, u = CAM.u, foc = CAM.foc, NEAR = .05, grey = C.muted, far = document.documentElement.dataset.theme === "dark" ? "#6b747f" : "#a7adb6";     // far: heights beyond the colours
+  // paths by colour, in parts (one very long path is slow to stroke)
+  let paths = new Map(), dots = new Map();
+  const line = (col, x1, y1, x2, y2) => {
+    if ((x1 < -9 && x2 < -9) || (y1 < -9 && y2 < -9) || (x1 > W + 9 && x2 > W + 9) || (y1 > H + 9 && y2 > H + 9)) return;
+    let q = paths.get(col); if (!q) paths.set(col, q = {l: [new Path2D()], n: 0, x: NaN, y: NaN});
+    if (q.n > 4000) { q.l.push(new Path2D()); q.n = 0; q.x = NaN; }
+    const p = q.l[q.l.length - 1]; if (q.x !== x1 || q.y !== y1) p.moveTo(x1, y1); p.lineTo(x2, y2); q.x = x2; q.y = y2; q.n++;
   };
-  const dot = (x, y, z, r) => { const a = p3(x, y, z); if (!a) return; (hasZ(z) ? dots[zBin(z)] : nodots).push([a[0], a[1], r]); };
-  const dimP = new Path2D(), dimD = [], syms = [];
-  const segD = (x1, y1, z1, x2, y2, z2) => { const a = p3(x1, y1, z1), b = p3(x2, y2, z2); if (a && b) { dimP.moveTo(a[0], a[1]); dimP.lineTo(b[0], b[1]); } };
-  const dotD = (x, y, z, r) => { const a = p3(x, y, z); if (a) dimD.push([a[0], a[1], r]); };
-  // floor grid
-  const b = M3.box || unionBounds([PLAN.bounds].concat(LAYERS.filter(l => l.on).map(l => PREP[l.id] && PREP[l.id].bounds)));
-  if (b && UI.grid) {
-    const w = Math.max(b[2] - b[0], b[3] - b[1]), p = Math.pow(10, Math.floor(Math.log10(w / 8))), st = [1, 2, 5, 10].map(m => m * p).find(v => w / v <= 12) || p * 10;
-    ctx.strokeStyle = C.grid; ctx.lineWidth = 1; ctx.beginPath();
-    const x0 = Math.floor(b[0] / st) * st, x1 = Math.ceil(b[2] / st) * st, y0 = Math.floor(b[1] / st) * st, y1 = Math.ceil(b[3] / st) * st;
-    for (let x = x0; x <= x1 + 1e-9; x += st) { const a = p3(x, y0, null), c = p3(x, y1, null); if (a && c) { ctx.moveTo(a[0], a[1]); ctx.lineTo(c[0], c[1]); } }
-    for (let y = y0; y <= y1 + 1e-9; y += st) { const a = p3(x0, y, null), c = p3(x1, y, null); if (a && c) { ctx.moveTo(a[0], a[1]); ctx.lineTo(c[0], c[1]); } }
-    ctx.stroke();
+  // a line of n corners, at(i) -> [x, y, z]; col: null = by height. Only what is in the area and in front of the camera; corners that fall on the same pixel are left out
+  const poly = (n, closed, at, col) => {
+    let a = null, ax = 0, ay = 0, ad = 0, au = 0, av = 0;
+    for (let i = 0, m = n + (closed ? 1 : 0); i < m; i++) {
+      const b = at(i % n), z = hasZ(b[2]), X = b[0] - O[0] - e[0], Y = b[1] - O[1] - e[1], Z = (z ? b[2] - M3.z0 : 0) * M3.ex - e[2];
+      const bd = X * f[0] + Y * f[1] + Z * f[2], bu = X * rr[0] + Y * rr[1] + Z * rr[2], bv = X * u[0] + Y * u[1] + Z * u[2]; let bx = 0, by = 0;
+      if (bd >= NEAR) { bx = W / 2 + foc * bu / bd; by = H / 2 - foc * bv / bd; }
+      if (a) {
+        if (ad >= NEAR && bd >= NEAR && i < m - 1 && Math.abs(bx - ax) < .7 && Math.abs(by - ay) < .7) continue;
+        if ((ad >= NEAR || bd >= NEAR) && (!A || !(Math.max(a[0], b[0]) < A[0] || Math.min(a[0], b[0]) > A[2] || Math.max(a[1], b[1]) < A[1] || Math.min(a[1], b[1]) > A[3]))) {
+          let x1 = ax, y1 = ay, x2 = bx, y2 = by;
+          if (ad < NEAR || bd < NEAR) {     // through the camera plane: cut there
+            const t = (NEAR - ad) / (bd - ad), qx = W / 2 + foc * (au + t * (bu - au)) / NEAR, qy = H / 2 - foc * (av + t * (bv - av)) / NEAR;
+            if (ad < NEAR) { x1 = qx; y1 = qy; } else { x2 = qx; y2 = qy; }
+          }
+          const zm = (a[2] + b[2]) / 2; line(col || (hasZ(a[2]) && z ? (zOut(zm) ? far : zCol(zm)) : NOZ), x1, y1, x2, y2);
+        }
+      }
+      a = b; ax = bx; ay = by; ad = bd; au = bu; av = bv;
+    }
+  };
+  const dot = (x, y, z, r, col) => { if (!in3(x, y)) return; const a = p3(x, y, z); if (!a || a[0] < -5 || a[1] < -5 || a[0] > W + 5 || a[1] > H + 5) return; col = col || (hasZ(z) ? (zOut(z) ? far : zCol(z)) : NOZ); let q = dots.get(col); if (!q) dots.set(col, q = []); q.push(a[0], a[1], r); };
+  const flush = (w, alpha) => {
+    ctx.lineWidth = w; ctx.lineJoin = ctx.lineCap = "round"; ctx.globalAlpha = alpha;
+    for (const [c, q] of paths) { ctx.strokeStyle = c; for (const p of q.l) ctx.stroke(p); }
+    for (const [c, d] of dots) { ctx.fillStyle = c; for (let i = 0; i < d.length; i += 9000) { ctx.beginPath(); for (let j = i; j < Math.min(i + 9000, d.length); j += 3) { ctx.moveTo(d[j] + d[j + 2], d[j + 1]); ctx.arc(d[j], d[j + 1], d[j + 2], 0, 6.3); } ctx.fill(); } }
+    ctx.globalAlpha = 1; paths = new Map(); dots = new Map();
+  };
+  const near = b => !A || inter(b, A), tiny = b => {     // smaller than a pixel, however it is turned
+    const X = (b[0] + b[2]) / 2 - O[0] - e[0], Y = (b[1] + b[3]) / 2 - O[1] - e[1], s = Math.hypot(b[2] - b[0], b[3] - b[1]), d = Math.hypot(X, Y) - s; return d > 0 && s * foc < .7 * d; };
+  const ring = (it) => (i) => [it.x + it.r * Math.cos(i / 24 * 6.2832), it.y + it.r * Math.sin(i / 24 * 6.2832), it.z];
+  // the grid on the floor: where things are drawn, its step from what the plan showed
+  if (UI.grid) {
+    const v = M3.view, k = Math.min(M3.k, 5), w = Math.max(v[2] - v[0], v[3] - v[1]), p = Math.pow(10, Math.floor(Math.log10(w / 8))), st = [1, 2, 5, 10].map(m => m * p).find(q => w / q <= 12) || p * 10;
+    const cx = (v[0] + v[2]) / 2, cy = (v[1] + v[3]) / 2, x0 = Math.floor((cx - (cx - v[0]) * k) / st), x1 = Math.ceil((cx + (v[2] - cx) * k) / st), y0 = Math.floor((cy - (cy - v[1]) * k) / st), y1 = Math.ceil((cy + (v[3] - cy) * k) / st);
+    for (let x = x0; x <= x1; x++) poly(2, false, i => [x * st, (i ? y1 : y0) * st, null], C.grid);
+    for (let y = y0; y <= y1; y++) poly(2, false, i => [(i ? x1 : x0) * st, y * st, null], C.grid);
+    flush(1, 1);
   }
   // background data
   for (const L of LAYERS) {
-    if (!L.on) continue; const P = PREP[L.id]; if (!P || P.problem) continue;
+    const P = L.on && PREP[L.id]; if (!P || P.problem || (P.bounds && !near(P.bounds))) continue;
     if (P.plan) {
       for (const it of P.plan) {
-        if (it.k === "line") { const n = it.p.length + (it.closed ? 1 : 0); for (let i = 1; i < n; i++) { const a = it.p[i - 1], c = it.p[i % it.p.length]; seg(a[0], a[1], a[2], c[0], c[1], c[2]); } }
-        else if (it.k === "pt") dot(it.x, it.y, it.z, 1.5);
+        if (it.k === "line") poly(it.p.length, it.closed, i => it.p[i], plan ? grey : null);
+        else if (it.k === "pt") dot(it.x, it.y, it.z, 1.5, plan ? grey : null);
       }
       continue;
     }
-    for (const f of P.feats) {
-      if (!L.subs[f.s] || !L.subs[f.s].on) continue;
-      if (f.t === "L") { const c = f.c, z = f.z; for (let i = 2; i < c.length; i += 2) seg(c[i - 2], c[i - 1], z ? z[i / 2 - 1] : null, c[i], c[i + 1], z ? z[i / 2] : null); }
-      else if (f.t === "A") f.c.forEach((c, k) => { const z = f.z && f.z[k]; const n = c.length / 2; for (let i = 1; i <= n; i++) { const j = i % n; seg(c[2 * i - 2], c[2 * i - 1], z ? z[i - 1] : null, c[2 * j], c[2 * j + 1], z ? z[j] : null); } });
-      else if (f.t === "P") dot(f.c[0], f.c[1], f.z, 2);
+    const cols = L.subs.map(q => q.color === "fg" ? C.fg : readable(q.color));
+    for (const g of P.feats) {
+      if (!L.subs[g.s] || !L.subs[g.s].on || !near(g.b)) continue;
+      const col = plan ? cols[g.s] : null;
+      if (g.t === "P") dot(g.c[0], g.c[1], g.z, 2, col);
+      else if ((g.t === "L" || g.t === "A") && !tiny(g.b)) (g.t === "A" ? g.c : [g.c]).forEach((c, k) => { const z = g.t === "A" ? g.z && g.z[k] : g.z; poly(c.length / 2, g.t === "A", i => [c[2 * i], c[2 * i + 1], z ? z[i] : null], col); });
     }
   }
+  flush(plan ? 1.2 : 2, 1);
   // the survey: hidden layers left out, highlighted layers in colour and the rest grey
-  for (const it of PLAN.items) {
-    if (!visible(it)) continue;
-    const dm = HL.size && !HL.has(it.L), sg = dm ? segD : seg, dt = dm ? dotD : dot;
-    if (it.k === "line") { const n = it.p.length + (it.closed ? 1 : 0); for (let i = 1; i < n; i++) { const a = it.p[i - 1], c = it.p[i % it.p.length]; sg(a[0], a[1], a[2], c[0], c[1], c[2]); } }
-    else if (it.k === "hole") { for (let i = 0; i < 24; i++) { const a = i / 24 * 6.2832, c = (i + 1) / 24 * 6.2832; sg(it.x + it.r * Math.cos(a), it.y + it.r * Math.sin(a), it.z, it.x + it.r * Math.cos(c), it.y + it.r * Math.sin(c), it.z); } }
-    else if (it.k === "pt" && it.t === "vertex") { if (UI.vertices) dt(it.x, it.y, it.z, 1.8); }
-    else if (it.k === "pt") { if (dm) dotD(it.x, it.y, it.z, 3); else { const a = p3(it.x, it.y, it.z); if (a) syms.push([a, it]); } }
+  const syms = [], dim = (it) => HL.size && !HL.has(it.L), items = PLAN.items.filter(it => visible(it) && (it.k === "line" ? near(it.b) : in3(it.x, it.y)));
+  for (const D of [true, false]) {
+    if (D && !HL.size) continue;
+    for (const it of items) {
+      if (!!dim(it) !== D) continue;
+      const col = D ? grey : plan && it.k !== "pt" ? geomColor(it) : null;
+      if (it.k === "line") { if (!tiny(it.b)) poly(it.p.length, it.closed, i => it.p[i], col); }
+      else if (it.k === "hole") poly(24, true, ring(it), col);
+      else if (it.k === "pt" && it.t === "vertex") { if (UI.vertices) dot(it.x, it.y, it.z, 1.8, col || (plan ? C.feature : null)); }
+      else if (it.k === "pt") { if (D) dot(it.x, it.y, it.z, 3, col); else { const a = p3(it.x, it.y, it.z); if (a && a[0] > -60 && a[1] > -60 && a[0] < W + 60 && a[1] < H + 60) syms.push([a, it]); } }
+    }
+    flush(D ? 1.5 : 2, D ? .35 : 1);
   }
-  ctx.lineWidth = 1.5; ctx.strokeStyle = C.muted; ctx.globalAlpha = .35; ctx.stroke(dimP);
-  ctx.fillStyle = C.muted; ctx.beginPath(); for (const d of dimD) { ctx.moveTo(d[0] + d[2], d[1]); ctx.arc(d[0], d[1], d[2], 0, 6.3); } ctx.fill(); ctx.globalAlpha = 1;
-  ctx.lineWidth = 2; ctx.lineCap = "round";
-  ctx.strokeStyle = NOZ; ctx.globalAlpha = .75; ctx.stroke(noz); ctx.globalAlpha = 1;
-  bins.forEach((P, i) => { ctx.strokeStyle = RAMP[i]; ctx.stroke(P); });
-  const drawDots = (arr, col) => { ctx.fillStyle = col; ctx.beginPath(); for (const d of arr) { ctx.moveTo(d[0] + d[2], d[1]); ctx.arc(d[0], d[1], d[2], 0, 6.3); } ctx.fill(); };
-  drawDots(nodots, NOZ); dots.forEach((arr, i) => drawDots(arr, RAMP[i]));
   // point symbols as in the plan, at their size in the view (near: larger); no height: magenta ring
   const vs = V.s;
   syms.sort((p, q) => q[0][2] - p[0][2]);
@@ -13296,13 +13369,13 @@ let hover3 = null, HOV3 = null;
 function hit3(px, py) {
   let best = null, bd = 36;
   const test = (it, pts) => { let a = null; for (const q of pts) { const b = p3(q[0], q[1], q[2]); if (a && b) { const d = segD2(px, py, a, b); if (d < bd) { bd = d; best = it; } } a = b; } };
-  for (const it of IDX.lines) { if (visible(it) && (!HL.size || HL.has(it.L))) test(it, it.p.concat(it.closed ? [it.p[0]] : [])); }
-  for (const it of IDX.holes) { if (visible(it) && (!HL.size || HL.has(it.L))) test(it, Array.from({length: 25}, (_, i) => [it.x + it.r * Math.cos(i / 24 * 6.2832), it.y + it.r * Math.sin(i / 24 * 6.2832), it.z])); }
+  for (const it of IDX.lines) { if (visible(it) && (!M3.area || inter(it.b, M3.area)) && (!HL.size || HL.has(it.L))) test(it, it.p.concat(it.closed ? [it.p[0]] : [])); }
+  for (const it of IDX.holes) { if (visible(it) && in3(it.x, it.y) && (!HL.size || HL.has(it.L))) test(it, Array.from({length: 25}, (_, i) => [it.x + it.r * Math.cos(i / 24 * 6.2832), it.y + it.r * Math.sin(i / 24 * 6.2832), it.z])); }
   return best ? {k: "geom", it: best} : null;
 }
 function nearest3(px, py, tol) {
   let best = -1, bd = tol * tol; const vis = rowsVisible();
-  PLAN.rows.forEach((r, i) => { if (!vis(i)) return; const a = p3(+r[1], +r[2], +r[3]); if (!a) return; const d = (a[0] - px) ** 2 + (a[1] - py) ** 2; if (d < bd) { bd = d; best = i; } });
+  PLAN.rows.forEach((r, i) => { if (!vis(i) || !in3(+r[1], +r[2])) return; const a = p3(+r[1], +r[2], +r[3]); if (!a) return; const d = (a[0] - px) ** 2 + (a[1] - py) ** 2; if (d < bd) { bd = d; best = i; } });
   return best;
 }
 function set3d(on) {
@@ -13319,6 +13392,21 @@ function set3d(on) {
 }
 $("btn3d").onclick = () => set3d(!M3.on);
 $("exRange").addEventListener("input", () => { const e = +$("exRange").value; M3.t[2] = M3.t[2] / M3.ex * e; M3.eye[2] = M3.eye[2] / M3.ex * e; M3.ex = e; $("exTxt").textContent = e + "×"; draw(); });
+$("arRange").addEventListener("input", () => { const p = +$("arRange").value, k = p >= 100 ? Infinity : Math.exp(p / 99 * Math.log(areaMax() * 4)) / 4; setArea(Math.abs(k - 1) < .06 ? 1 : k); draw(); });
+$("more3").onclick = () => { $("more3").textContent = $("leg3d").classList.toggle("open") ? "Close" : "3D view…"; };
+$("arRange").addEventListener("dblclick", () => { setArea(1); draw(); });
+for (const id of ["exRange", "arRange"]) $(id).addEventListener("change", () => $(id).blur());     // the keys fly again
+$("col3Seg").onclick = e => { const b = e.target.closest("button"); if (b) { UI.col3 = b.dataset.v; renderRamp(); draw(); saveView(); } };
+$("zAuto").onclick = () => { M3.own = false; M3.c0 = M3.zz[2]; M3.c1 = M3.zz[3]; renderRamp(); draw(); };
+for (const id of ["rhLo", "rhHi"]) {     // the ends of the colours: drag, arrow keys, or type the height below
+  const h = $(id), lo = id === "rhLo", put = z => { const g = .01; lo ? setRamp(Math.min(z, M3.c1 - g), M3.c1) : setRamp(M3.c0, Math.max(z, M3.c0 + g)); }; let q = null;
+  h.addEventListener("pointerdown", e => { const b = $("ramp").getBoundingClientRect(); q = {b, e: rampEnds()}; h.setPointerCapture(e.pointerId); e.preventDefault(); });
+  h.addEventListener("pointermove", e => { if (q) put(q.e[0] + Math.max(0, Math.min(1, (e.clientX - q.b.left) / q.b.width)) * (q.e[1] - q.e[0])); });
+  for (const n of ["pointerup", "pointercancel"]) h.addEventListener(n, () => { q = null; });
+  h.addEventListener("keydown", e => { const d = {ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1}[e.key]; if (d) { e.preventDefault(); e.stopPropagation(); put((lo ? M3.c0 : M3.c1) + d * (M3.zz[1] - M3.zz[0]) / 100); } });
+  const inp = $(lo ? "zLo" : "zHi"); inp.onkeydown = e => { if (e.key === "Enter") inp.blur(); };
+  inp.onchange = () => { const v = parseFloat(inp.value.replace(",", ".")); if (isFinite(v) && (lo ? v < M3.c1 : v > M3.c0)) put(v); else toast("The left height has to be below the right one", true); inp.blur(); renderRamp(); };
+}
 
 /* ---- flying through the 3D view: W A S D, Q up, E down, with a little inertia ---- */
 const FLY = {keys: new Set(), v: [0, 0, 0], last: 0, raf: 0, MIN: 0.05, MAX: 100};
@@ -13678,7 +13766,7 @@ let EDRAG = null;   // {row (-1: a new point, drawn out of the line: ghost), x0,
 function editPick(px, py, r = 9) {     // the survey point to move: visible, of a highlighted layer if any, not a station
   let best = -1, bd = r * r; const vis = rowsVisible(), pr = project();
   PLAN.rows.forEach((q, i) => {
-    const a = pr([+q[1], +q[2], +q[3]]); if (!a) return;
+    if (M3.on && !in3(+q[1], +q[2])) return; const a = pr([+q[1], +q[2], +q[3]]); if (!a) return;
     const d = (a[0] - px) ** 2 + (a[1] - py) ** 2; if (d < bd && vis(i) && !(PLAN.src && PLAN.src[i] === "station")) { bd = d; best = i; }
   });
   return best;
@@ -13708,7 +13796,7 @@ const PICK_R = 16;
 function editSnap(px, py, skip, radius) {     // radius: only given when a known point is picked - then own vertices count too
   const scr = M3.on ? (q) => p3(q[0], q[1], q[2]) : (q) => [sx(q[0]), sy(q[1])];
   let bp = null, bpd = radius ? radius * radius : 100, bs = null, bsd = 64;
-  const x = M3.on ? null : wx(px), y = M3.on ? null : wy(py), t = Math.max(12, radius || 0) / V.s, vb = M3.on ? null : [x - t, y - t, x + t, y + t];
+  const x = M3.on ? null : wx(px), y = M3.on ? null : wy(py), t = Math.max(12, radius || 0) / V.s, vb = M3.on ? M3.area : [x - t, y - t, x + t, y + t];
   const tryP = (q, lab, fix) => { const a = scr(q); if (!a) return; const d = (a[0] - px) ** 2 + (a[1] - py) ** 2 - (fix ? 36 : 0); if (d < bpd) { bpd = d; bp = {x: q[0], y: q[1], z: q[2], snap: "point", lab, fix}; } };
   if (radius) for (const f of S.settings.fixed || []) tryP([f.E, f.N, f.H], f.name, true);     // the list wins over measurements of the same point
   const tryS = (qa, qb, lab) => {
@@ -13717,7 +13805,7 @@ function editSnap(px, py, skip, radius) {     // radius: only given when a known
     const d = (a[0] + u * dx - px) ** 2 + (a[1] + u * dy - py) ** 2;
     if (d < bsd) { bsd = d; bs = {x: qa[0] + u * (qb[0] - qa[0]), y: qa[1] + u * (qb[1] - qa[1]), z: qa[2] != null && qb[2] != null ? qa[2] + u * (qb[2] - qa[2]) : null, snap: "line", lab}; }
   };
-  for (const it of IDX.pts) { if (it.row === skip || !visible(it)) continue; tryP([it.x, it.y, hasZ(it.z) ? it.z : null], PLAN.rows[it.row][0]); }
+  for (const it of IDX.pts) { if (it.row === skip || !visible(it) || (M3.on && !in3(it.x, it.y))) continue; tryP([it.x, it.y, hasZ(it.z) ? it.z : null], PLAN.rows[it.row][0]); }
   for (const it of IDX.lines) {
     if (!visible(it)) continue;
     const n = it.p.length;
@@ -13946,6 +14034,7 @@ function selectRow(i, center, field, scroll = true) {     // field: open with th
   const r = PLAN.rows[i]; if (!r) return;
   sel = {row: i}; pick = null;
   const inf = PLAN.info[i] || {}, d = inf.id, ro = PLAN.editable === false, own = inf.kind !== "station", mv = own && PLAN.can_add, L = rowLayer(i), line = inf.geom && IDX.lines.find(x => x.g === inf.geom);
+  show3(+r[1], +r[2]);
   if (center && !M3.on) { V.cx = +r[1]; V.cy = +r[2]; if (V.s < 30) V.s = 60; saveView(); }
   draw(); highlightRow(scroll);
   let px = sx(+r[1]), py = sy(+r[2]);
@@ -15229,6 +15318,7 @@ function connect() {
     await loadPlan();
     if (S.dataset) { S.dataset.n = PLAN.rows.length; renderStatus(); }
     const p = lastPoint();
+    if (p) show3(p.x, p.y);
     if (UI.follow && p) { const X = sx(p.x), Y = sy(p.y); if (X < W * .15 || X > W * .85 || Y < H * .15 || Y > H * .85) { V.cx = p.x; V.cy = p.y; saveView(); } }
     draw();
   });

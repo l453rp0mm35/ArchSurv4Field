@@ -12,7 +12,7 @@ You need **Python 3.7 or newer**, and for Bluetooth or a cable also **pyserial**
 - **Mac:** open the program *Terminal*, type `python3` and a space, drag the file `AS4Field.py` into the Terminal window, and press Enter. (Double-clicking the `.py` file usually opens an editor instead.)
 
   If you prefer a double-click: files downloaded from GitHub lose the permission to run. Type `chmod +x` and a space in Terminal, drag `AS4Field.command` into the window and press Enter. After that, a double-click on `AS4Field.command` starts AS4Field. The first time macOS may refuse: right-click the file, choose **Open**, then **Open** again.
-- **Linux:** `python3 AS4Field.py`
+- **Linux:** `python3 AS4Field.py`. The file dialogs need the package `python3-tk` (its name on Debian and Ubuntu). For Bluetooth or a cable your user usually has to be in the group that may use serial ports, often `dialout`.
 
 AS4Field opens in a window of its own (Edge or Chrome), otherwise in your default browser. It is a local page that only this computer can open. Beside it there is a small text window. Keep it open while you work: closing it ends AS4Field. If you close only the plan, AS4Field goes on recording; start it again, and the window comes back. The button at the top right ends AS4Field.
 
@@ -441,7 +441,7 @@ The ruler in the toolbar (or **M**) measures in the plan. Click points; they sna
 
 ![3D view](../media/as4field_3d.png)
 
-The **3D** button in the toolbar shows the survey and all background data in 3D:
+The **3D** button in the toolbar shows the survey and the background data in 3D. It starts with the area the plan shows, and the grid on the floor covers the same area.
 
 - Everything that has a height is coloured by that height.
 - Anything without one (no Z, or Z = 0) is drawn in magenta, on the floor.
@@ -454,7 +454,14 @@ To move around (**Orbit**):
 - **Right-drag** or **Shift-drag** to move it.
 - Use the **wheel** to zoom.
 
-Measured points carry their symbols in 3D too, larger when near. Hover a line, polygon or point to see its attributes, as in the plan. The 3D view opens on the area the plan shows, so a second excavation far away does not shrink the first; **Whole survey** shows everything.
+Measured points carry their symbols in 3D too, larger when near. Hover a line, polygon or point to see its attributes, as in the plan. **Whole survey** in the toolbar shows the whole survey.
+
+**The panel beside the toolbar** (in small windows behind the button **3D view…**):
+
+- **By height / As in plan:** colours by height, or the colours of the plan, including those chosen for layers or taken from the database.
+- **The colour scale:** drag its two ends, or type the heights below it. Whatever is lower or higher turns grey, so small differences inside the range stand out. **Auto** goes back to the range AS4Field chose: 2 % to 98 % of all heights, the few beyond it take the colours of the ends.
+- **Heights** stretches small height differences, up to 20 times.
+- **Distance** sets how far things are drawn, from a quarter of the area the plan showed up to everything (right end). A double-click goes back to that area. What is not drawn cannot be clicked either. A new measurement, or a point you choose in the table, is always drawn: the area grows to it.
 
 **Fly** (or simply press W, A, S or D in the 3D view):
 
@@ -463,7 +470,6 @@ Measured points carry their symbols in 3D too, larger when near. Hover a line, p
 - **Drag with the wheel pressed** (or the left button) to look around.
 - The **wheel** sets the speed, from 0.05 to 100 m/s; it is shown at the bottom left. There is no zoom while flying: fly to the feature.
 - **Esc** returns to orbiting.
-- Use the **Heights** slider beside the toolbar to stretch small height differences.
 - Click a point, line or polygon to open it, just as in the plan. Edit mode works too: the pencil button.
 
 ## Master file
