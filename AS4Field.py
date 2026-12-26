@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-AS4Field 0.9.4-beta - the ArchSurv field plan in the browser (MIT licence)
+AS4Field 0.13.0-beta - the ArchSurv field plan in the browser (MIT licence)
 https://github.com/l453rp0mm35/ArchSurv4Field
 
 Receives the measurements of a total station (Bluetooth, cable, network),
@@ -1153,6 +1153,7 @@ import argparse
 import base64
 import collections
 import datetime
+import functools
 import hashlib
 import importlib
 import io
@@ -1167,6 +1168,8 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
+import unicodedata
 import urllib.request
 import webbrowser
 import xml.etree.ElementTree as ET
@@ -1174,7 +1177,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
 
-AS4FV_VERSION = "0.9.4-beta"
+AS4FV_VERSION = "0.13.0-beta"
 DEFAULT_UI_PORT = 47460
 
 
@@ -1211,9 +1214,12 @@ SAMPLE_METHOD = dict(zip("ABCDEFGHIJ", (
     "soil waterlogged sample")))
 
 
+RX_AS4 = re.compile(r"^(\d{4,6})([A-Za-z])(\d{2})(\d{3,6})$")
+
+
 def parse_as4(pid):
     """-> dict or None. Feature: leading zeros dropped, padded to 4 digits."""
-    m = re.match(r"^(\d{4,6})([A-Za-z])(\d{2})(\d{3,6})$", pid or "")
+    m = RX_AS4.match(pid or "")
     if not m or m.group(3) not in CATEGORY:
         return None
     feat = str(int(m.group(1))).rjust(4, "0")
@@ -1612,9 +1618,9 @@ def _edit_rw5(line, field, value):
     return ",".join(parts + ["--" + value])
 
 
-def _text_layout(lines, upto):
+def _text_layout(lines, upto, order):
     """Columns of line number upto (1-based) as read_text takes them: from a
-    header row above it, otherwise point = column 1, code = column 5."""
+    header row above it, otherwise by the column order (PENZD, PNEZD)."""
     for line in lines[:upto - 1]:
         t = line.strip()
         if not t:
@@ -1630,7 +1636,7 @@ def _text_layout(lines, upto):
                         break
             if "e" in m and "n" in m:
                 return m
-    return {"pid": 0, "e": 1, "n": 2, "z": 3, "code": 4}
+    return {"pid": 0, "e": order.index("E"), "n": order.index("N"), "z": 3, "code": 4}
 
 
 def _edit_text(line, use, field, value):
@@ -1682,6 +1688,7 @@ class Dataset(object):
         self.history = []
         self.version = 0
         self.plan = None
+        self.others = {}          # find and sample numbers of the other days (see mark_numbers)
         self._raw_fh = None
 
     @property
@@ -1720,6 +1727,7 @@ class Dataset(object):
     def replan(self):
         self._mark_manual()
         self.plan = synthesize([r["row"] for r in self.rows])
+        mark_numbers(self.rows, self.plan["info"], self.opts.get("num_scope", "all"), self.others)
         self.version += 1
 
     def write_csv(self):
@@ -1817,32 +1825,11 @@ class Dataset(object):
         elif self.fmt == "rw5":
             new = _edit_rw5(line, field, value)
         else:
-            new = _edit_text(line, _text_layout(self.raw, r["line"]), field, value)
+            new = _edit_text(line, self._columns(r["line"]), field, value)
         return ln, new
 
-    def edit(self, index, field, value):
-        """field 'id' or 'code': the new value goes into the raw line."""
-        self.edit_many([(index, field, value)])
-
-    def edit_many(self, changes):
-        """Several corrections as one step (one undo): [(index, 'id'|'code', value)]."""
-        changes = [(i, f, _check_value(v, "point ID" if f == "id" else "code")) for i, f, v in changes]
-        if not changes:
-            return
-        self._remember()
-        try:
-            if self.fmt == "list":
-                for i, f, v in changes:
-                    self.rows[i]["row"][0 if f == "id" else 4] = v
-            else:
-                for i, f, v in changes:
-                    ln, new = self._edit_line(i, f, v)
-                    self.raw[ln] = new
-        except Exception:
-            raw, rows, _ = self.history.pop()
-            self.raw, self.rows = raw, rows
-            raise
-        self._save()
+    def _columns(self, line):
+        return _text_layout(self.raw, line, self.opts.get("text_order") or "PENZD")
 
     # -- points entered by hand (GSI): marked as keyboard input in words 81-83 ---------------------
     def _mark_manual(self):
@@ -1861,118 +1848,121 @@ class Dataset(object):
             w = blocks[r["block"]] if r["block"] < len(blocks) else {}
             r["manual"] = bool(w.get("81") is not None and w["81"].info[2:3] == "1")
 
-    def add_vertex(self, run, pos, x, y):
+    def add_vertex(self, run, pos, x, y, z=None):
         """A vertex entered by hand between run[pos-1] and run[pos] (run: the row
         indices of a line or polygon in vertex order; pos == len(run): after the
-        last one). The new GSI line goes right after the previous vertex, marked as
+        last one). It goes right after the previous vertex, in a GSI file marked as
         keyboard input; the following numbers of the run move up by one where
-        needed. Height: between the two neighbours. One undo step."""
-        if self.fmt != "gsi":
-            raise ValueError("points can be added by hand in GSI survey files only")
+        needed. Height (if none is given): between the two neighbours. One undo
+        step. -> (ID, height, row, how many numbers moved up)"""
+        self._can_move()
         if not (1 <= pos <= len(run)):
             raise ValueError("no place for a vertex there")
         prev = self.rows[run[pos - 1]]
         nxt = self.rows[run[pos]] if pos < len(run) else None
-        m = re.match(r"^(\d{4,6})([A-Za-z])(\d{2})(\d{3,6})$", prev["row"][0])
+        m = RX_AS4.match(prev["row"][0])
         if not m:
             raise ValueError("%s is not an ArchSurv ID" % prev["row"][0])
         width, seq = len(m.group(4)), int(m.group(4))
-        new_id = m.group(1) + m.group(2) + m.group(3) + str(seq + 1).rjust(width, "0")
-        changes = []
-        if nxt is not None:
-            mn = re.match(r"^(\d{4,6})([A-Za-z])(\d{2})(\d{3,6})$", nxt["row"][0])
-            if mn and int(mn.group(4)) <= seq + 1:      # no gap: the rest of the run moves up by one
-                for k in run[pos:]:
-                    mk = re.match(r"^(\d{4,6})([A-Za-z])(\d{2})(\d{3,6})$", self.rows[k]["row"][0])
-                    if not mk:
-                        continue
-                    q = int(mk.group(4)) + 1
-                    if len(str(q)) > len(mk.group(4)):
-                        raise ValueError("the numbers of this line run out (%s)" % self.rows[k]["row"][0])
-                    changes.append((k, "id", mk.group(1) + mk.group(2) + mk.group(3) + str(q).rjust(len(mk.group(4)), "0")))
         if len(str(seq + 1)) > width:
             raise ValueError("the numbers of this line run out")
-        # height between the neighbours, by distance along the segment
-        za = _fnum(prev["row"][3])
-        zb = _fnum(nxt["row"][3]) if nxt else None
-        if nxt and za and zb:
-            ax, ay, bx, by = float(prev["row"][1]), float(prev["row"][2]), float(nxt["row"][1]), float(nxt["row"][2])
-            L = math.hypot(bx - ax, by - ay)
-            t = 0.5 if L == 0 else max(0.0, min(1.0, ((x - ax) * (bx - ax) + (y - ay) * (by - ay)) / (L * L)))
-            z = za + (zb - za) * t
-        else:
-            z = za or zb or 0.0
-        # the new line, shaped like the previous vertex's measurement
-        blocks = [b for _, b in split_blocks([self.raw[prev["line"] - 1]])]
-        w = [parse_line(b) for b in blocks if "11" in parse_line(b)][prev["block"]]
-        if not all(k in w for k in ("81", "82", "83")):
-            raise ValueError("the neighbouring measurement has no coordinates (81-83) to copy the format from - "
-                             "switch the instrument to a mask with coordinates")
-        star = "*" if w["11"].raw.startswith("*") else ""
-
-        def word(src, value_text):
-            if len(value_text) > len(src.data):
-                raise ValueError("%s does not fit into the %d characters of this GSI file" % (value_text, len(src.data)))
-            return star + src.wi + src.info + "+" + value_text.rjust(len(src.data), "0")
-
-        def coord(src, v):
-            div = LENGTH_DIVISOR.get(src.unit, 1000.0)
-            n = int(round(abs(v) * div))
-            info = src.info[:2] + "1" + src.info[3:]           # input mode 1: entered by hand
-            txt = str(n)
-            if len(txt) > len(src.data):
-                raise ValueError("coordinate does not fit into this GSI file")
-            return src.wi + info + ("-" if v < 0 else "+") + txt.rjust(len(src.data), "0")
-        id_txt = new_id
-        if len(id_txt) > len(w["11"].data):
-            short = id_txt.lstrip("0")
-            if len(short) <= len(w["11"].data) and restore_as4_id(short.rjust(len(w["11"].data), "0")) == id_txt:
-                id_txt = short
-        toks = [word(w["11"], id_txt), coord(w["81"], x), coord(w["82"], y), coord(w["83"], z)]
-        code = prev["row"][4]
-        if code and code.strip("-"):
-            toks.append("71....+" + code.rjust(len(w["11"].data), "0"))
-        new_line = " ".join(toks) + " "
-        before_rows = [list(r["row"]) for r in self.rows]
+        new_id = m.group(1) + m.group(2) + m.group(3) + str(seq + 1).rjust(width, "0")
+        changes = []
+        mn = RX_AS4.match(nxt["row"][0]) if nxt else None
+        if mn and int(mn.group(4)) <= seq + 1:          # no gap: the rest of the run moves up by one
+            for k in run[pos:]:
+                mk = RX_AS4.match(self.rows[k]["row"][0])
+                if not mk:
+                    continue
+                q = str(int(mk.group(4)) + 1)
+                if len(q) > len(mk.group(4)):
+                    raise ValueError("the numbers of this line run out (%s)" % self.rows[k]["row"][0])
+                changes.append((k, "id", mk.group(1) + mk.group(2) + mk.group(3) + q.rjust(len(mk.group(4)), "0")))
+        if z is None:                                    # between the neighbours, by distance along the segment
+            za = _fnum(prev["row"][3])
+            zb = _fnum(nxt["row"][3]) if nxt else 0.0
+            z = za or zb
+            if za and zb:
+                ax, ay, bx, by = float(prev["row"][1]), float(prev["row"][2]), float(nxt["row"][1]), float(nxt["row"][2])
+                L = math.hypot(bx - ax, by - ay)
+                z += (zb - za) * (0.5 if L == 0 else max(0.0, min(1.0, ((x - ax) * (bx - ax) + (y - ay) * (by - ay)) / (L * L))))
+        row = [new_id, "%.3f" % x, "%.3f" % y, "%.3f" % z, prev["row"][4]]
+        expect = [list(r["row"]) for r in self.rows]
+        for k, f, v in changes:
+            expect[k][0] = v
         self._remember()
         try:
             for k, f, v in changes:
-                ln, nl = self._edit_line(k, f, v)
-                self.raw[ln] = nl
-            base = list(self.raw)
-            # right after the previous vertex; if that takes code lines from their
-            # measurement (codes 'after' or detected), after those code lines
-            spots = [prev["line"]]
-            j = prev["line"]
-            while j < len(base) and _code_only(base[j]):
-                j += 1
-            if j != prev["line"]:
-                spots.append(j)
-            ok = False
-            for at in spots:
-                self.raw = base[:at] + [new_line] + base[at:]
-                rows, _ = convert_raw(self.fmt, self.raw, **self.convert_opts())
-                ids = [r["row"][0] for r in rows]
-                others = [r["row"] for r in rows if r["row"][0] != new_id]
-                expect = [list(r) for r in before_rows]
-                for k, f, v in changes:
-                    expect[k][0] = v
-                if new_id in ids and len(rows) == len(before_rows) + 1 and others == expect:
-                    ok = True
-                    break
-            if not ok:
-                raise ValueError("the point could not be added without changing other measurements "
-                                 "(check 'The instrument sends' and 'Code lines')")
+                if self.fmt == "list":
+                    self.rows[k]["row"][0] = v
+                else:
+                    ln, line = self._edit_line(k, f, v)
+                    self.raw[ln] = line
+            if self.fmt == "list":
+                at = run[pos - 1] + 1
+                self.rows.insert(at, {"row": row, "line": 0, "block": 0, "source": "list"})
+            else:
+                at = self._insert_raw(prev, row, x, y, z, expect)
         except Exception:
             raw, rows, _ = self.history.pop()
             self.raw, self.rows = raw, rows
             self.replan()
             raise
         self._save()
-        return new_id, z
+        return new_id, z, at, len(changes)
+
+    def _insert_raw(self, prev, row, x, y, z, expect):
+        """The new measurement as a line right after that of prev; if that takes code lines from their
+        measurement (codes 'after' or detected), after those code lines. -> its row"""
+        base, spots, j = list(self.raw), [prev["line"]], prev["line"]
+        if self.fmt == "gsi":
+            line = self._gsi_vertex(prev, row, x, y, z)
+        else:
+            line, use = base[j - 1], self._columns(j)
+            for f, v in zip(("pid", "e", "n", "z"), row):
+                line = _edit_text(line, use, f, v)
+        while j < len(base) and self.fmt == "gsi" and _code_only(base[j]):
+            j += 1
+        for at in dict.fromkeys(spots + [j]):
+            self.raw = base[:at] + [line] + base[at:]
+            rows = [r["row"] for r in convert_raw(self.fmt, self.raw, **self.convert_opts())[0]]
+            for i, r in enumerate(rows):
+                if r[0] == row[0] and rows[:i] + rows[i + 1:] == expect:
+                    return i
+        raise ValueError("the point could not be added without changing other measurements "
+                         "(check 'The instrument sends' and 'Code lines')")
+
+    def _gsi_vertex(self, prev, row, x, y, z):
+        """A GSI line for a vertex entered by hand, shaped like the measurement of prev."""
+        blocks = [b for _, b in split_blocks([self.raw[prev["line"] - 1]])]
+        w = [parse_line(b) for b in blocks if "11" in parse_line(b)][prev["block"]]
+        if not all(k in w for k in ("81", "82", "83")):
+            raise ValueError("the neighbouring measurement has no coordinates (81-83) to copy the format from - "
+                             "switch the instrument to a mask with coordinates")
+        star = "*" if w["11"].raw.startswith("*") else ""
+        width = len(w["11"].data)
+
+        def coord(src, v):
+            txt = str(int(round(abs(v) * LENGTH_DIVISOR.get(src.unit, 1000.0))))
+            if len(txt) > len(src.data):
+                raise ValueError("coordinate does not fit into this GSI file")
+            return src.wi + src.info[:2] + "1" + src.info[3:] + ("-" if v < 0 else "+") + txt.rjust(len(src.data), "0")      # input mode 1: entered by hand
+        pid = row[0]
+        if len(pid) > width:
+            short = pid.lstrip("0")
+            if len(short) <= width and restore_as4_id(short.rjust(width, "0")) == pid:
+                pid = short
+        if len(pid) > width:
+            raise ValueError("%s does not fit into the %d characters of this GSI file" % (pid, width))
+        toks = [star + w["11"].wi + w["11"].info + "+" + pid.rjust(width, "0"), coord(w["81"], x), coord(w["82"], y), coord(w["83"], z)]
+        if row[4] and row[4].strip("-"):
+            toks.append("71....+" + row[4].rjust(width, "0"))
+        return " ".join(toks) + " "
 
     # -- moving points (drag in edit mode) ------------------------------------------------------
-    def _gsi_move(self, line, block, x, y, z):
+    def _gsi_words(self, line, block, values, by_hand):
+        """Writes lengths {word: value} into measurement no. block of a GSI line; by_hand marks them
+        as keyboard input. -> (line, words found)"""
         toks = line.split(" ")
         cuts = [0]
         for i, tok in enumerate(toks):
@@ -1989,53 +1979,106 @@ class Dataset(object):
         done = set()
         for i in range(a, b):
             w = parse_word(toks[i])
-            if w is None or w.wi not in ("81", "82", "83"):
+            if w is None or w.wi not in values:
                 continue
-            v = {"81": x, "82": y, "83": z}[w.wi]
+            v = values[w.wi]
             div = LENGTH_DIVISOR.get(w.unit, 1000.0)
             txt = str(int(round(abs(v) * div)))
             if len(txt) > len(w.data):
                 raise ValueError("coordinate does not fit into this GSI file")
             star = "*" if toks[i].startswith("*") else ""
-            toks[i] = star + w.wi + w.info[:2] + "1" + w.info[3:] + ("-" if v < 0 else "+") + txt.rjust(len(w.data), "0")
+            toks[i] = star + w.wi + w.info[:2] + ("1" if by_hand else w.info[2:3]) + w.info[3:] + ("-" if v < 0 else "+") + txt.rjust(len(w.data), "0")
             done.add(w.wi)
+        return " ".join(toks), done
+
+    def _gsi_move(self, line, block, x, y, z):
+        line, done = self._gsi_words(line, block, {"81": x, "82": y, "83": z}, True)
         if done != {"81", "82", "83"}:
             raise ValueError("this measurement has no coordinates (words 81-83) - it can only be moved when the "
                              "instrument sends coordinates")
-        return " ".join(toks)
+        return line
 
-    def move_many(self, moves):
-        """Points moved by hand, one undo step: [(index, x, y, z)]. GSI: the new
-        coordinates go into words 81-83, marked as keyboard input; point lists
-        and text files: into their columns."""
-        if not moves:
-            return
+    def reflector(self, i):
+        """The reflector height written with measurement i (GSI word 87), or None."""
+        r = self.rows[i]
+        if self.fmt != "gsi" or r.get("source") == "station":
+            return None
+        blocks = [parse_line(b) for _, b in split_blocks([self.raw[r["line"] - 1]]) if "11" in parse_line(b)]
+        w = blocks[r["block"]].get("87") if r["block"] < len(blocks) else None
+        return w.length() if w is not None else None
+
+    def shift_heights(self, idx, dz, hr=None):
+        """Measured with a wrong reflector height: the heights of idx change by dz, as one undo step;
+        hr: the right reflector height, written where the file has one (GSI word 87)."""
         if self.fmt not in ("gsi", "list", "text"):
-            raise ValueError("points can be moved in GSI files, point lists and text coordinate files")
-        for i, x, y, z in moves:
-            if self.rows[i].get("source") == "station":
-                raise ValueError("a station cannot be moved")
+            raise ValueError("heights can be corrected in GSI files, point lists and text coordinate files")
+        want = [_fnum(r["row"][3]) for r in self.rows]
+        for i in idx:
+            want[i] += dz
+        values = {} if hr is None else {"87": hr}
         self._remember()
         try:
-            if self.fmt == "list":
-                for i, x, y, z in moves:
-                    r = self.rows[i]["row"]
-                    r[1], r[2] = "%.3f" % x, "%.3f" % y
-                    if z is not None:
-                        r[3] = "%.3f" % z
-            else:
-                for i, x, y, z in moves:
-                    r = self.rows[i]
-                    ln = r["line"] - 1
-                    zz = z if z is not None else (_fnum(r["row"][3]) or 0.0)
-                    if self.fmt == "gsi":
-                        self.raw[ln] = self._gsi_move(self.raw[ln], r["block"], x, y, zz)
-                    else:
-                        use = _text_layout(self.raw, r["line"])
-                        line = self.raw[ln]
-                        for f, v in (("e", x), ("n", y), ("z", zz)):
-                            line = _edit_text(line, use, f, "%.3f" % v)
-                        self.raw[ln] = line
+            for i in idx:
+                r, z = self.rows[i], want[i]
+                ln = r["line"] - 1
+                if self.fmt == "list":
+                    r["row"][3] = "%.3f" % z
+                elif self.fmt == "gsi":
+                    self.raw[ln], _ = self._gsi_words(self.raw[ln], r["block"], dict(values, **{"83": z}), False)
+                else:
+                    self.raw[ln] = _edit_text(self.raw[ln], self._columns(r["line"]), "z", "%.3f" % z)
+        except Exception:
+            raw, rows, _ = self.history.pop()
+            self.raw, self.rows = raw, rows
+            raise
+        self._save()
+        got = [_fnum(r["row"][3]) for r in self.rows]
+        if len(got) != len(want) or any(abs(a - b) > 0.0015 for a, b in zip(got, want)):
+            self.undo()
+            raise ValueError("these heights are computed from the angles and the file has no reflector height (word 87) - nothing changed")
+
+    def _can_move(self):
+        if self.fmt not in ("gsi", "list", "text"):
+            raise ValueError("points can be moved or added in GSI files, point lists and text files with coordinates")
+
+    def _move_raw(self, i, x, y, z):
+        """New coordinates for measurement i (z None: its height stays). GSI: words 81-83, marked as
+        keyboard input; point lists and text files: their columns."""
+        r = self.rows[i]
+        if r.get("source") == "station":
+            raise ValueError("a station cannot be moved")
+        z = z if z is not None else _fnum(r["row"][3])
+        if self.fmt == "list":
+            r["row"][1:4] = ["%.3f" % v for v in (x, y, z)]
+            return
+        ln = r["line"] - 1
+        if self.fmt == "gsi":
+            self.raw[ln] = self._gsi_move(self.raw[ln], r["block"], x, y, z)
+        else:
+            for f, v in (("e", x), ("n", y), ("z", z)):
+                self.raw[ln] = _edit_text(self.raw[ln], self._columns(r["line"]), f, "%.3f" % v)
+
+    def edit_point(self, i, values):
+        """Several values of one measurement as one undo step: {id, code, x, y, z}."""
+        texts = [(f, _check_value(values[f], w)) for f, w in (("id", "point ID"), ("code", "code")) if values.get(f) is not None]
+        self.move_many([(i, values["x"], values["y"], values["z"])] if values.get("x") is not None else [], [(i, f, v) for f, v in texts])
+
+    def move_many(self, moves, texts=()):
+        """Points moved by hand, one undo step: [(index, x, y, z)]; texts: IDs and codes changed with it."""
+        if not moves and not texts:
+            return
+        if moves:
+            self._can_move()
+        self._remember()
+        try:
+            for i, f, v in texts:
+                if self.fmt == "list":
+                    self.rows[i]["row"][0 if f == "id" else 4] = v
+                else:
+                    ln, line = self._edit_line(i, f, v)
+                    self.raw[ln] = line
+            for i, x, y, z in moves:
+                self._move_raw(i, x, y, z)
         except Exception:
             raw, rows, _ = self.history.pop()
             self.raw, self.rows = raw, rows
@@ -2043,19 +2086,14 @@ class Dataset(object):
         self._save()
         for i, x, y, z in moves:
             r = self.rows[i]["row"] if i < len(self.rows) else None
-            if r is None or abs((_fnum(r[1]) or 0) - x) > 0.002 or abs((_fnum(r[2]) or 0) - y) > 0.002:
+            if r is None or abs(_fnum(r[1]) - x) > 0.002 or abs(_fnum(r[2]) - y) > 0.002 or z is not None and abs(_fnum(r[3]) - z) > 0.002:
                 self.undo()
-                raise ValueError("the moved point is computed from its angles here ('The instrument sends: polar') - "
-                                 "it cannot be moved")
+                raise ValueError("this point is computed from its angles ('The instrument sends: Angles + distance') - "
+                                 "its coordinates cannot be changed")
 
-    def set_id(self, index, new_id):
-        self.edit(index, "id", new_id)
-
-    def set_code(self, index, code):
-        self.edit(index, "code", code)
-
-    def delete(self, index):
-        self.delete_many([index])
+    def edit_many(self, changes):
+        """Several corrections as one step (one undo): [(index, 'id'|'code', value)]."""
+        self.move_many([], [(i, f, _check_value(v, "point ID" if f == "id" else "code")) for i, f, v in changes])
 
     def delete_many(self, indices):
         """Discards several measurements as one step (one undo): whole layers,
@@ -3223,19 +3261,39 @@ def _code3(code):
     return "---" if c.strip("-") == "" else c
 
 
-def synthesis_features(rows, plan, originfile, epsg):
+def extra_columns(cols, values, short=False):
+    """Columns of the feature sheet or a database for an export -> (names, {feature: {name: text}},
+    {column: name, where another was needed}). short: for Shapefiles, at most 10 plain letters."""
+    taken, names = {f[:10].lower() if short else f.lower() for f in POINTDATA_FIELDS + GEOM_FIELDS + VERTEX_FIELDS + ["fid", "geom", "layer"]}, {}
+    for c in cols:
+        base = c.strip().replace('"', "'")
+        if short:
+            for a, b in zip("äöüÄÖÜß", ("ae", "oe", "ue", "Ae", "Oe", "Ue", "ss")):
+                base = base.replace(a, b)
+            base = re.sub(r"\W+", "_", unicodedata.normalize("NFKD", base).encode("ascii", "ignore").decode("ascii")).strip("_")[:10].strip("_") or "field"
+        n, k = base, 2
+        while n.lower() in taken:
+            n, k = (base[:10 - len(str(k)) - 1] if short else base) + "_%d" % k, k + 1
+        taken.add(n.lower())
+        names[c] = n
+    return list(names.values()), {f: {names[c]: v for c, v in e.items() if c in names and v} for f, e in values.items()}, {c: n for c, n in names.items() if c != n}
+
+
+def synthesis_features(rows, plan, originfile, epsg, extra=None):
     """-> [(table, geometry type, coordinates xyz, properties)] in the order and
     with the fields of AS4 Synthesis: polygons (with the postholes), polylines,
-    pointdata (with the posthole centres and stations), vertices."""
+    pointdata (with the posthole centres and stations), vertices.
+    extra: {feature: {column: text}}, added to everything of the feature."""
     elev = plan.get("elev") or {}
     out = []
 
     def common(feat, code):
         e = elev.get(feat)
         mx, mn = (round(e[0], 3), round(e[1], 3)) if e else (None, None)
-        return {"ID": int(feat), "code": code, "maxH": mx, "minH": mn, "maxHtemp": pseudo_date(mx),
-                "minHtemp": pseudo_date(mn), "originfile": originfile, "of_epsg": epsg, "IDstring": feat,
-                "ID_code": feat + "_" + code, "code_ID": code + "_" + feat}
+        return dict((extra or {}).get(int(feat), {}), **{
+            "ID": int(feat), "code": code, "maxH": mx, "minH": mn, "maxHtemp": pseudo_date(mx),
+            "minHtemp": pseudo_date(mn), "originfile": originfile, "of_epsg": epsg, "IDstring": feat,
+            "ID_code": feat + "_" + code, "code_ID": code + "_" + feat})
     for it in plan["items"]:
         if it["k"] == "line":
             code = _code3(it.get("code"))
@@ -3284,14 +3342,21 @@ def synthesis_features(rows, plan, originfile, epsg):
     return out
 
 
-def _plan_features(rows, plan, originfile="", epsg=""):
-    return synthesis_features(rows, plan, originfile, epsg)
+def _tables(rows, plan, crs, originfile, extra):
+    """{table: (geometry type, fields, [(coordinates, properties)])}, and the number of objects. extra: (columns, {feature: {column: text}})"""
+    cols, values = extra or ([], {})
+    feats = synthesis_features(rows, plan, originfile, crs or "", values)
+    out = collections.OrderedDict((t, (gt, fields + cols, [])) for t, gt, fields in (
+        ("polygons", "Polygon", GEOM_FIELDS), ("polylines", "LineString", GEOM_FIELDS), ("pointdata", "Point", POINTDATA_FIELDS), ("vertices", "Point", VERTEX_FIELDS)))
+    for table, _, co, props in feats:
+        out[table][2].append((co, props))
+    return out, len(feats)
 
 
-def export_geojson(path, rows, plan, crs, originfile=""):
-    feats = []
-    for table, gt, co, props in _plan_features(rows, plan, originfile, crs or ""):
-        p = {"layer": table}
+def export_geojson(path, rows, plan, crs, originfile="", extra=None):
+    feats, cols = [], dict.fromkeys(extra[0] if extra else [], "")
+    for table, gt, co, props in synthesis_features(rows, plan, originfile, crs or "", extra and extra[1]):
+        p = dict({"layer": table}, **cols)
         p.update(props)
         feats.append({"type": "Feature", "properties": p, "geometry": {"type": gt, "coordinates": co}})
     gj = {"type": "FeatureCollection", "name": os.path.splitext(os.path.basename(path))[0], "features": feats}
@@ -3350,19 +3415,15 @@ def _qml_rules(kind, rules):
             "<symbols>%s</symbols></renderer-v2></qgis>" % ("".join(rl), "".join(sy)))
 
 
-def export_gpkg(path, rows, plan, crs, originfile="", styles=None):
-    """The four layers of AS4 Synthesis as one GeoPackage (3D geometries).
+def export_gpkg(path, rows, plan, crs, originfile="", styles=None, extra=None):
+    """The four layers of AS4 Synthesis as one GeoPackage (3D geometries). extra: more columns, see _tables.
     styles: [(layer, '#rrggbb', [geom_ID])] -> QGIS default styles (layer_styles)
     for polygons and polylines, so the colours come along."""
     if os.path.exists(path):
         os.remove(path)
     m = re.match(r"EPSG:(\d+)$", crs or "")
     srs = int(m.group(1)) if m else -1
-    feats = _plan_features(rows, plan, originfile, crs or "")
-    tables = collections.OrderedDict([("polygons", ("Polygon", GEOM_FIELDS, [])), ("polylines", ("LineString", GEOM_FIELDS, [])),
-                                      ("pointdata", ("Point", POINTDATA_FIELDS, [])), ("vertices", ("Point", VERTEX_FIELDS, []))])
-    for table, gt, co, props in feats:
-        tables[table][2].append((co, props))
+    tables, n = _tables(rows, plan, crs, originfile, extra)
     con = sqlite3.connect(path)
     try:
         c = con.cursor()
@@ -3418,7 +3479,7 @@ def export_gpkg(path, rows, plan, crs, originfile="", styles=None):
         con.commit()
     finally:
         con.close()
-    return len(feats)
+    return n
 
 
 # ---- export: the same four layers as Shapefiles (one set of .shp .shx .dbf .cpg .prj each) ----
@@ -3508,15 +3569,11 @@ def _write_dbf(path, fields, recs):
         fh.write(b"\x1a")
 
 
-def export_shp(folder, rows, plan, crs, originfile="", prj=None):
+def export_shp(folder, rows, plan, crs, originfile="", prj=None, extra=None):
     """polygons, polylines, pointdata, vertices as Shapefiles in folder.
-    prj: the coordinate system as WKT (written as .prj when given)."""
+    prj: the coordinate system as WKT (written as .prj when given); extra: more columns, see _tables."""
     os.makedirs(folder, exist_ok=True)
-    feats = _plan_features(rows, plan, originfile, crs or "")
-    tables = collections.OrderedDict([("polygons", ("Polygon", GEOM_FIELDS, [])), ("polylines", ("LineString", GEOM_FIELDS, [])),
-                                      ("pointdata", ("Point", POINTDATA_FIELDS, [])), ("vertices", ("Point", VERTEX_FIELDS, []))])
-    for table, gt, co, props in feats:
-        tables[table][2].append((co, props))
+    tables, n = _tables(rows, plan, crs, originfile, extra)
     for table, (gt, fields, items) in tables.items():
         base = os.path.join(folder, table)
         recs = [_shp_record(gt, co) for co, _ in items]
@@ -3545,7 +3602,7 @@ def export_shp(folder, rows, plan, crs, originfile="", prj=None):
                 fh.write(prj)
         elif os.path.exists(base + ".prj"):
             os.remove(base + ".prj")
-    return len(feats)
+    return n
 
 
 # ---- layer names as AS4IMPORT gives them (AS4:layer-value, AS4:point-layer) -----------------------
@@ -4081,7 +4138,7 @@ def _swap_xy(c):
 
 
 def web_download(url):
-    data, _ = _http_get(url)
+    data, ctype = _http_get(url)
     name = os.path.basename(urlparse(url).path) or "download"
     if not os.path.splitext(name)[1]:
         ext = {"application/json": ".geojson", "application/geo+json": ".geojson", "application/zip": ".zip",
@@ -4121,6 +4178,20 @@ class LineFramer(object):
         return out
 
 
+class NoAnswer(ValueError):
+    """The instrument did not answer (off, out of reach, busy)."""
+
+
+class NotKnown(ValueError):
+    """The instrument does not know the command."""
+
+
+def transaction(text):
+    """The transaction number of a GeoCOM command or answer: %R1Q,2011,3: and %R1P,0,3:0,1.5 -> 3 (0: none)."""
+    m = re.match(r"%R1[QP],\d+,(\d+):", text)
+    return int(m.group(1)) if m else 0
+
+
 class Source(threading.Thread):
     label = "source"
 
@@ -4153,27 +4224,41 @@ class SerialSource(Source):
         Source.__init__(self, on_line, on_status)
         self.on_talk = on_talk or (lambda text: None)   # commands and answers, for the Raw data tab
         self.ack = ack          # answer every line with '?' (instruments that wait for the receiver, e.g. TPS1200 GSI output)
-        self.cmds = queue.Queue()   # GSI Online commands from AS4Field: [command, event, answer]
+        self.cmds = queue.Queue()   # commands from AS4Field: [command, event, answer, timeout, until, quiet]
+        self.waiting = None         # the command that waits for its answer
         self.port, self.baud, self.parity = mac_port(port), int(baud), parity
         self.bytesize, self.stopbits = int(bytesize), float(stopbits)
         self.label = self.port
 
-    def ask(self, cmd, timeout=20.0):
-        """A command to the instrument (GSI Online or GeoCOM) -> its answer line.
+    def ask(self, cmd, timeout=20.0, quiet=False):
+        """A command to the instrument (GSI Online or GeoCOM) -> its answer line. quiet: not shown in Raw data.
         Measurements the instrument sends on its own still go to on_line."""
         if not self.is_alive():
-            raise ValueError("not connected to the instrument")
-        item = [cmd, threading.Event(), [], timeout]
+            raise NoAnswer("not connected to the instrument")
+        item = [cmd, threading.Event(), [], timeout, time.time() + timeout, quiet]
         self.cmds.put(item)
         item[1].wait(timeout + 2)
         if not item[2]:
-            raise ValueError("no answer from the instrument to %s - check that it is switched on and connected" % cmd)
+            raise NoAnswer("no answer from the instrument to %s - check that it is switched on and connected" % cmd)
         ans = item[2][0].strip()
         if ans.startswith("%R1P"):
             return ans
         if ans.startswith("@E") or ans.startswith("@W"):
-            raise ValueError("the instrument answers %s to %s%s" % (ans, cmd, GSI_ERRORS.get(ans[:5], "")))
+            raise {"@W100": NoAnswer, "@W127": NotKnown}.get(ans[:5], ValueError)("the instrument answers %s to %s%s" % (ans, cmd, GSI_ERRORS.get(ans[:5], "")))
         return ans
+
+    def busy(self):
+        return self.waiting is not None or not self.cmds.empty()
+
+    @staticmethod
+    def is_answer(line, cmd=None):
+        """Is this line an answer (to cmd), and not a measurement the instrument sent by itself?"""
+        t = line.strip().lstrip("*")
+        if cmd is None:
+            return t.startswith(("%R1P", "@", "?"))
+        if cmd.startswith("%R1Q"):               # the number of another command: its answer, too late
+            return t.startswith("%R1P") and transaction(t) in (0, transaction(cmd))
+        return t.startswith(("@", "?")) or not t.startswith("11") or "/WI11" in cmd
 
     def run(self):
         importlib.invalidate_caches()
@@ -4187,35 +4272,44 @@ class SerialSource(Source):
             ser = framer = None
             try:
                 self.status("connecting", "opening %s" % self.port)
-                ser = serial.Serial(self.port, self.baud, timeout=0.3, parity=self.parity,
+                ser = serial.Serial(self.port, self.baud, timeout=0.3, write_timeout=5, parity=self.parity,
                                     bytesize=self.bytesize,
                                     stopbits=1 if self.stopbits == 1 else self.stopbits)
                 self.status("listening", "%s open - waiting for measurements" % self.port)
                 wait = 1.0
                 framer = LineFramer()
-                waiting, deadline = None, 0
+                self.waiting, deadline = None, 0
                 while not self.halt.is_set():
-                    if waiting is None and not self.cmds.empty():
-                        waiting = self.cmds.get()
-                        ser.write((waiting[0] + "\r\n").encode("ascii"))
-                        self.on_talk("-> " + waiting[0])
-                        deadline = time.time() + waiting[3]
+                    if self.waiting is None and not self.cmds.empty():
+                        self.waiting = self.cmds.get()
+                        if time.time() > self.waiting[4]:      # asked while the port was away: nobody waits for it any more
+                            self.waiting = None
+                            continue
+                        ser.write((self.waiting[0] + "\r\n").encode("ascii"))
+                        if not self.waiting[5]:
+                            self.on_talk("-> " + self.waiting[0])
+                        deadline = time.time() + self.waiting[3]
                     data = ser.read(ser.in_waiting or 1)
                     if data:
                         for line in framer.push(data):
-                            if waiting is not None:          # the answer to AS4Field's command
-                                self.on_talk("<- " + line)
-                                waiting[2].append(line)
-                                waiting[1].set()
-                                waiting = None
+                            if self.waiting is not None and self.is_answer(line, self.waiting[0]):
+                                if not self.waiting[5]:
+                                    self.on_talk("<- " + line)
+                                self.waiting[2].append(line)
+                                self.waiting[1].set()
+                                self.waiting = None
+                                continue
+                            if self.is_answer(line):     # too late: not a measurement
+                                self.on_talk("<- %s (too late, not used)" % line)
                                 continue
                             if self.ack:
                                 ser.write(b"?\r\n")
                             self.on_line(line)
-                    if waiting is not None and time.time() > deadline:
-                        self.on_talk("<- (no answer within %g s)" % waiting[3])
-                        waiting[1].set()
-                        waiting = None
+                    if self.waiting is not None and time.time() > deadline:
+                        if not self.waiting[5]:
+                            self.on_talk("<- (no answer within %g s)" % self.waiting[3])
+                        self.waiting[1].set()
+                        self.waiting = None
             except Exception as exc:   # port gone (Bluetooth out of range), busy, ...
                 self.partial(framer)
                 if self.halt.is_set():
@@ -4465,6 +4559,9 @@ DIALOG_TYPES = {
     "dataset": [("Measurements", "*.gsi *.GSI *.sdr *.SDR *.raw *.RAW *.rw5 *.RW5 *.idx *.IDX *.txt *.TXT *.csv *.CSV *.asc"),
                 ("All files", "*.*")],
     "master": [("ArchSurv point list", "*.csv *.CSV"), ("All files", "*.*")],
+    "project": [("AS4Field project", "*.as4project"), ("All files", "*.*")],
+    "zip": [("Backup of a project", "*.zip"), ("All files", "*.*")],
+    "instrument": [("AS4Field instrument", "*.as4instrument"), ("All files", "*.*")],
     "cad": [("AS4CAD settings", "*.dat"), ("All files", "*.*")],
     "table": [("Tables and databases", "*.csv *.CSV *.txt *.tsv *.xlsx *.xlsm *.xls *.ods *.dbf *.DBF *.accdb *.mdb *.odb "
                "*.sqlite *.sqlite3 *.db *.gpkg"), ("All files", "*.*")],
@@ -4482,8 +4579,8 @@ def native_dialog(kind, start=""):
         "k, s, ft = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])\n"
         "if k == 'folder':\n"
         "    p = filedialog.askdirectory(initialdir=s or None, title='AS4Field - folder')\n"
-        "elif k == 'csvsave':\n"
-        "    p = filedialog.asksaveasfilename(initialdir=os.path.dirname(s) or None, initialfile=os.path.basename(s), title='AS4Field - save the point list as', defaultextension='.csv', filetypes=ft)\n"
+        "elif k in ('csvsave', 'inssave'):\n"
+        "    p = filedialog.asksaveasfilename(initialdir=os.path.dirname(s) or None, initialfile=os.path.basename(s), title='AS4Field - save as', defaultextension=os.path.splitext(s)[1], filetypes=ft)\n"
         "elif k == 'save':\n"
         "    p = filedialog.asksaveasfilename(initialdir=s or None, title='AS4Field - master file', defaultextension='.csv', filetypes=ft)\n"
         "elif k == 'data':\n"
@@ -4493,7 +4590,7 @@ def native_dialog(kind, start=""):
         "    p = filedialog.askopenfilename(initialdir=s or None, title='AS4Field - choose a file', filetypes=ft)\n"
         "sys.stdout.write(p or '')\n")
     try:
-        r = subprocess.run([sys.executable, "-c", code, kind, start or "", json.dumps(DIALOG_TYPES.get("master" if kind in ("save", "csvsave") else kind, []))],
+        r = subprocess.run([sys.executable, "-c", code, kind, start or "", json.dumps(DIALOG_TYPES.get({"save": "master", "csvsave": "master", "inssave": "instrument"}.get(kind, kind), []))],
                            capture_output=True, text=True, timeout=900)
     except Exception:
         return None
@@ -7198,9 +7295,35 @@ def parse_color(v):
 # the instrument stays on internal recording, so its own programs (also
 # its station setup) keep working; AS4Field asks for each measurement.
 # -------------------------------------------------------------------------
-GEOCOM_RC = {1283: " (measurement without distance)", 1284: "", 1285: "", 1288: " (no distance - aim at the target)",
-             1290: " (distance measurement not started)", 1292: " (no distance measured yet)", 3077: " (no answer from the instrument's system)",
-             13: " (instrument busy)", 2: " (command not known to this instrument)"}
+# GeoCOM return codes that come with valid values: not all corrections active (compensator off), accuracy not verified
+GEOCOM_WARN = (1283, 1284)
+# only the angles are valid, there is no distance
+GEOCOM_ANGLES = (1285, 1288, 1289)
+GEOCOM_RC = {1285: " (no distance - aim at the target)", 1288: " (no distance - aim at the target)",
+             1289: " (no distance - aim at the target)", 1290: " (no valid angle - level the instrument)",
+             1291: " (wrong EDM settings on the instrument)", 1292: " (no distance - aim at the target)",
+             1293: " (instrument busy)", 13: " (instrument busy)", 2: " (value not accepted by this instrument)", 5: " (command not known to this instrument)",
+             27: " (command not known to this instrument)", 3081: " (command not known to this instrument)", 25: " (the instrument sleeps)",
+             3077: " (no answer in time)", 3108: " (the instrument sleeps)", 3109: " (the instrument is off)"}
+GEOCOM_BUSY, GEOCOM_UNKNOWN = (13, 25, 1293, 3077, 3108, 3109), (5, 27, 3081)
+# parsing the words of a survey file is most of the work after each measurement; the words never change
+parse_word = functools.lru_cache(maxsize=1 << 18)(parse_word)
+
+
+# EDM modes (TMC_GetEdmMode): 1 on reflector tape, 5 8 11 without a prism, all others on a prism
+EDM_TARGET = {1: "tape", 5: "none", 8: "none", 11: "none"}
+
+
+class NoRemote(ValueError):
+    """The instrument takes no commands: measurements have to be released on it."""
+
+
+class CircleLost(ValueError):
+    """The horizontal circle changed in an unknown way: the known points have to be measured again."""
+
+
+def angle_diff(a, b):
+    return (a - b + math.pi) % (2 * math.pi) - math.pi
 
 
 def gsi_polar(ans):
@@ -7240,6 +7363,8 @@ def free_station(points, hi=0.0):
     cl, cg = sum(loc) / len(loc), sum(glo) / len(glo)
     a = [z - cl for z in loc]
     b = [z - cg for z in glo]
+    if min(max(abs(x) for x in a), max(abs(y) for y in b)) < 0.01:
+        raise ValueError("a free station needs known points at two different places")
     s = sum(x.conjugate() * y for x, y in zip(a, b))
     rot = s / abs(s)                       # counterclockwise rotation of the local frame
     scale = abs(s) / sum(abs(x) ** 2 for x in a)
@@ -7307,7 +7432,9 @@ def measurement_line(pid, e, n, h, hz=None, v=None, sd=None, hr=None):
     toks = [gsi_id_word(pid)]
     if hz is not None:
         toks += ["21.322+%016d" % int(round(math.degrees(hz) % 360 * 1e5 / 0.9)),
-                 "22.322+%016d" % int(round(math.degrees(v) * 1e5 / 0.9)), gsi_len_word("31", sd), gsi_len_word("87", hr or 0.0)]
+                 "22.322+%016d" % int(round(math.degrees(v) * 1e5 / 0.9)), gsi_len_word("31", sd)]
+    if hr is not None:
+        toks.append(gsi_len_word("87", hr))
     toks += [gsi_len_word("81", e), gsi_len_word("82", n), gsi_len_word("83", h)]
     return " ".join(toks) + " "
 
@@ -7330,6 +7457,494 @@ def next_point_id(np_):
     if len(str(n)) > w:
         raise ValueError("the running number has more than %d digits" % w)
     return f.zfill(4) + c + s + str(n).zfill(w)
+
+
+# -------------------------------------------------------------------------
+# Projects and saved instruments. A project is one small file (JSON) in the
+# folder of the excavation: what belongs to the excavation, with paths
+# relative to it, so that the folder can be moved or copied to another
+# computer. The connection to the instrument belongs to the computer (port
+# numbers differ), so instruments are saved there under a name.
+# -------------------------------------------------------------------------
+PROJECT_EXT = ".as4project"
+INSTRUMENT_EXT = ".as4instrument"
+PROJECT_KEYS = ("out_dir", "file_name", "dataset", "master", "master_days", "crs", "crs_name", "crs_def",
+                "layers", "layer_names", "layer_colors", "sym_zoom", "sym_style", "cad_settings",
+                "db", "db_colors", "tile_sources", "map_on", "map_src", "map_opacity", "view",
+                "code_blocks", "output", "text_order", "stations", "station_e", "station_n", "station_h", "station_hi",
+                "next_pt", "pc_ids", "live_code", "fixed", "num_scope", "check_tol", "warn_dh", "warn_dl", "limit", "limit_buf",
+                "sheet", "sheet_fields", "find_fields", "stake", "grids", "export_cols", "day_do", "backup_dir", "print")
+INSTRUMENT_KEYS = ("source", "serial_port", "baud", "parity", "bytesize", "stopbits", "gsi_ack", "tcp_host", "tcp_port",
+                   "instrument_format", "text_order", "code_blocks", "output", "rproto", "ask_target")
+
+
+def _into_project(path, base):
+    """An absolute path inside the project folder -> relative to it, with / on every system."""
+    if not path or re.match(r"^[a-z][a-z0-9+.\-]+://", path, re.I):
+        return path
+    try:
+        rel = os.path.relpath(os.path.abspath(path), base)
+    except ValueError:                       # another drive (Windows)
+        return path
+    return path if rel.startswith("..") else "./" + ("" if rel == "." else rel.replace(os.sep, "/"))
+
+
+def _out_of_project(path, base):
+    return os.path.normpath(os.path.join(base, *path[2:].split("/"))) if str(path).startswith("./") else path
+
+
+def _project_paths(d, fn):
+    """The project values d with fn applied to every path in them."""
+    d = json.loads(json.dumps(d))
+    for k in ("out_dir", "dataset", "master", "cad_settings", "sheet", "backup_dir"):
+        if d.get(k):
+            d[k] = fn(d[k])
+    if (d.get("db") or {}).get("path"):
+        d["db"]["path"] = fn(d["db"]["path"])
+    for e in d.get("layers") or []:
+        for k in ("path", "cache"):
+            if e.get(k):
+                e[k] = fn(e[k])
+    for k in ("layer_colors", "master_days"):
+        if d.get(k):
+            d[k] = {fn(p): v for p, v in d[k].items()}
+    return d
+
+
+def project_text(s, path):
+    base = os.path.dirname(os.path.abspath(path))
+    d = _project_paths({k: s[k] for k in PROJECT_KEYS}, lambda p: _into_project(p, base))
+    return json.dumps(dict({"as4field_project": 1}, **d), indent=1, ensure_ascii=False)
+
+
+def read_project(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise ValueError("the project %s cannot be read (%s)" % (os.path.basename(path), exc))
+    if not isinstance(d, dict) or "as4field_project" not in d:
+        raise ValueError("%s is not an AS4Field project" % os.path.basename(path))
+    out = json.loads(json.dumps({k: DEFAULTS[k] for k in PROJECT_KEYS}))
+    for k in PROJECT_KEYS:
+        dv = DEFAULTS[k]
+        num = isinstance(dv, (int, float)) and not isinstance(dv, bool)
+        if k in d and (isinstance(d[k], (int, float)) if num else isinstance(d[k], type(dv))):
+            out[k] = dict(dv, **d[k]) if k in ("db", "next_pt", "layer_names", "db_colors", "day_do", "print") else d[k]
+    base = os.path.dirname(os.path.abspath(path))
+    out["out_dir"], out["fixed"], out["stake"], out["limit"] = out["out_dir"] or base, clean_fixed(out["fixed"]), clean_fixed(out["stake"]), clean_limit(out["limit"])
+    out["grids"] = clean_grids(out["grids"])
+    try:
+        out["sheet_fields"] = [[str(n), k if k in FIELD_KINDS else "text"] for n, k in out["sheet_fields"]]
+        check_fields([n for n, _ in out["sheet_fields"]])
+        check_fields(out["find_fields"])
+    except (ValueError, TypeError, AttributeError):
+        out["sheet_fields"], out["find_fields"] = json.loads(json.dumps([SHEET_FIELDS, FIND_FIELDS]))
+    return _project_paths(out, lambda p: _out_of_project(p, base))
+
+
+# -------------------------------------------------------------------------
+# Fixed points: the list of known points of the excavation. Its coordinates
+# count, not those of later measurements of the same point.
+# -------------------------------------------------------------------------
+def to_number(v):
+    v = str(v if v is not None else "").strip().replace(",", ".")
+    try:
+        f = float(v)
+    except ValueError:
+        return None
+    return f if math.isfinite(f) else None
+
+
+def clean_fixed(points):
+    out, seen = [], set()
+    for p in points or []:
+        if not isinstance(p, dict):
+            continue
+        name, e, n, h = str(p.get("name") or "").strip()[:40], to_number(p.get("E")), to_number(p.get("N")), to_number(p.get("H"))
+        if not name or e is None or n is None or name in seen:
+            continue
+        seen.add(name)
+        out.append({"name": name, "E": e, "N": n, "H": h, "note": str(p.get("note") or "").strip()[:200]})
+        if p.get("grid"):                    # a point to stake out that belongs to a grid
+            out[-1]["grid"] = str(p["grid"])[:10]
+    return out
+
+
+def clean_grids(v):
+    """The grids to stake out: name -> corner E N H, columns c every dx, rows r every dy, direction a (gon), rotation point pE pN."""
+    out = {}
+    for name, g in (v.items() if isinstance(v, dict) else ()):
+        q = {k: to_number(g.get(k)) for k in ("E", "N", "H", "c", "dx", "r", "dy", "a", "pE", "pN")} if isinstance(g, dict) else {}
+        if q and all(q[k] is not None for k in q if k != "H"):
+            out[str(name)[:10]] = q
+    return out
+
+
+def clean_limit(v):
+    """The limit of the excavation: {"p": [[x, y], ...]}, or {}."""
+    p = []
+    for q in (v.get("p") or []) if isinstance(v, dict) else []:
+        x, y = (to_number(q[0]), to_number(q[1])) if isinstance(q, (list, tuple)) and len(q) >= 2 else (None, None)
+        if x is not None and y is not None:
+            p.append([x, y])
+    return {"p": p} if len(p) > 2 else {}
+
+
+def read_fixed(path, opts):
+    """Fixed points from any file AS4Field reads as measurements, or from a table
+    name, east, north, height (height optional; ; , tab or spaces; decimal comma with ; or tab).
+    A heading that names north first swaps the two."""
+    pts, swap = [], False
+    if os.path.splitext(path)[1].lower() in (".csv", ".txt", ".asc", ".tsv", ".koo", ".dat"):
+        for ln in read_text_lines(path):
+            s = ln.strip()
+            sep = ";" if s.count(";") >= 2 else ("\t" if s.count("\t") >= 2 else ("," if s.count(",") >= 2 else None))
+            c = [x.strip().strip('"') for x in (s.split(sep) if sep else s.split())]
+            e, n = (to_number(c[1]), to_number(c[2])) if len(c) >= 3 else (None, None)
+            if c and c[0] and e is not None and n is not None:
+                pts.append({"name": c[0], "E": n if swap else e, "N": e if swap else n, "H": to_number(c[3]) if len(c) > 3 else None})
+            elif len(c) >= 3 and not pts:
+                swap = bool(re.match(r"(n|north.*|hoch.*|hw)$", c[1], re.I) and re.match(r"(e|east.*|rechts.*|rw)$", c[2], re.I))
+    else:
+        ds = Dataset(path, dict(opts, num_scope="off"))
+        ds.load()
+        pts = [{"name": r["row"][0], "E": r["row"][1], "N": r["row"][2], "H": r["row"][3]} for r in ds.rows]
+    pts = clean_fixed(pts)
+    if not pts:
+        raise ValueError("no points found in %s - expected: name, east, north, height" % os.path.basename(path))
+    return pts
+
+
+# -------------------------------------------------------------------------
+# Find and sample numbers (point types 71 and 51): used once in the whole
+# excavation, or once per feature. Lines and polygons are left alone: a wall
+# is measured in many pieces, over several days, under one feature number.
+# -------------------------------------------------------------------------
+NUMBERED = {"71": "find", "51": "sample"}
+
+
+def _number_key(scope, d):
+    return (d["shape"], d["seq"]) if scope == "all" else (d["shape"], d["seq"], d["feature"])
+
+
+def mark_numbers(rows, info, scope, others):
+    """Adds a note to every find or sample whose number was used before, here or in others
+    {key: (pid, x, y, file)} (the other days). The same measurement in both is no conflict."""
+    if scope not in ("all", "feature"):
+        return
+    own = {}
+    for i, inf in enumerate(info):
+        d = inf["id"]
+        if not d or d["shape"] not in NUMBERED:
+            continue
+        row, key = rows[i]["row"], _number_key(scope, d)
+        what = "%s no. %d" % (NUMBERED[d["shape"]], d["seq"])
+        if key in own:
+            j = own[key]
+            inf["notes"].append("%s used twice: also %s (measurement %d)" % (what, rows[j]["row"][0], j + 1))
+            continue
+        own[key] = i
+        o = others.get(key)
+        if o and not (o[0] == row[0] and abs(o[1] - _fnum(row[1])) < 0.002 and abs(o[2] - _fnum(row[2])) < 0.002):
+            inf["notes"].append("%s already used: %s in %s" % (what, o[0], o[3]))
+
+
+# -------------------------------------------------------------------------
+# Station log: a table next to the survey file, one line per station, known
+# point and check, to open in a spreadsheet.
+# -------------------------------------------------------------------------
+STATION_LOG = ("time", "kind", "station", "point", "E", "N", "H", "dE_mm", "dN_mm", "dH_mm", "dL_mm", "reflector_height",
+               "instrument_height", "s_position_mm", "s_height_mm", "s_hz_mgon", "remark")
+
+
+def write_station_log(path, lines):
+    new = not os.path.exists(path) or os.path.getsize(path) == 0
+    with open(path, "a", encoding="utf-8", newline="") as fh:
+        if new:
+            fh.write(",".join(STATION_LOG) + "\n")
+        for d in lines:
+            cells = []
+            for k in STATION_LOG:
+                v = d.get(k)
+                if isinstance(v, float):
+                    v = "%.*f" % (4 if k in ("E", "N", "H") else 3 if k.endswith("height") else 1, v)
+                    v = v if v.strip("-0.") else v.lstrip("-")          # no -0.0
+                cells.append("" if v is None else re.sub(r"[,\r\n]+", " ", str(v)))
+            fh.write(",".join(cells) + "\n")
+
+
+# -------------------------------------------------------------------------
+# Feature sheet: a small notebook for the field, one entry per feature, and
+# additions to finds and samples. One SQLite file, made with the first entry.
+# Its columns work like those of a joined database: layer names, colours,
+# information. Nothing in AS4Field needs it.
+# -------------------------------------------------------------------------
+FIELD_KINDS = ("text", "long", "above", "below", "cuts", "cutby", "same")
+RELATIONS = {"above": "below", "below": "above", "cuts": "cutby", "cutby": "cuts", "same": "same"}
+SHEET_FIELDS = [["Type", "text"], ["Interpretation", "text"], ["Description", "long"], ["Dating", "text"], ["Author", "text"], ["Above", "above"], ["Below", "below"],
+                ["Cuts", "cuts"], ["Cut by", "cutby"], ["Same as", "same"], ["Note", "long"]]
+FIND_FIELDS = ["Material", "Count", "Note"]
+SHEET_KEYS = {"features": "Feature", "finds": "Point_ID"}
+
+
+def _numbers(text):
+    return {int(x) for x in re.findall(r"\d+", text or "")}
+
+
+def check_fields(names):
+    seen = set()
+    for n in names:
+        if not n or len(n) > 60 or re.search(r"[\[\]\x00-\x1f]", n):
+            raise ValueError("a field needs a name (without [ and ])")
+        if n.lower() in seen or n.lower() in ("feature", "point_id"):
+            raise ValueError("the field name %s is used twice or reserved" % n)
+        seen.add(n.lower())
+
+
+class Sheet(object):
+    def __init__(self, path):
+        self.path = path
+        self.read()
+
+    def read(self):
+        """{table: {key: {column: text}}} and the columns of each table, as they are in the file."""
+        self.data, self.cols = {t: {} for t in SHEET_KEYS}, {t: [] for t in SHEET_KEYS}
+        if not os.path.exists(self.path):
+            return
+        try:
+            db = sqlite3.connect(self.path)
+            try:
+                have = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+                for t in have & set(SHEET_KEYS):
+                    cur = db.execute("SELECT * FROM %s" % t)
+                    cols = [c[0] for c in cur.description]
+                    k = cols.index(SHEET_KEYS[t])
+                    self.cols[t] = cols[:k] + cols[k + 1:]
+                    for r in cur:
+                        self.data[t][r[k]] = {c: str(v) for c, v in zip(cols, r) if c != SHEET_KEYS[t] and v not in (None, "")}
+            finally:
+                db.close()
+        except (sqlite3.Error, ValueError) as e:
+            raise ValueError("the feature sheet %s cannot be read: %s" % (os.path.basename(self.path), e))
+
+    def change(self, table, columns, fn):
+        """Reads the file again, lets fn change the entries {key: {column: text}} of a table, writes it."""
+        self.read()
+        fn(self.data[table])
+        entries = {k: {c: v for c, v in e.items() if v} for k, e in self.data[table].items()}
+        self.data[table] = {k: e for k, e in entries.items() if e}
+        columns = list(columns) + [c for c in self.cols[table] if c not in columns and any(c in e for e in self.data[table].values())]
+        q = lambda c: '"%s"' % c.replace('"', '""')
+        key = SHEET_KEYS[table]
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        try:
+            db = sqlite3.connect(self.path)
+            try:
+                with db:
+                    db.execute("BEGIN")
+                    db.execute("DROP TABLE IF EXISTS %s" % table)
+                    db.execute("CREATE TABLE %s (%s %s PRIMARY KEY%s)" % (table, key, "INTEGER" if table == "features" else "TEXT", "".join(", %s TEXT" % q(c) for c in columns)))
+                    db.executemany("INSERT INTO %s VALUES (%s)" % (table, ",".join("?" * (len(columns) + 1))),
+                                   [[k] + [e.get(c, "") for c in columns] for k, e in sorted(self.data[table].items())])
+            finally:
+                db.close()
+        except sqlite3.Error as e:
+            self.read()
+            raise ValueError("the feature sheet could not be written: %s" % e)
+        self.cols[table] = columns
+
+
+def relate(entries, n, values, fields):
+    """Writes the values of feature n and keeps the other side of its relations: 12 above 13 -> 13 below 12."""
+    col = {}
+    for name, kind in fields:
+        col.setdefault(kind, name)
+    old, new = entries.get(n, {}), dict(entries.get(n, {}), **values)
+    entries[n] = new
+    for kind, back in RELATIONS.items():
+        if kind not in col or back not in col:
+            continue
+        a, b = _numbers(old.get(col[kind])), _numbers(new.get(col[kind]))
+        for m in (a | b) - (a & b) - {n}:
+            e = entries.setdefault(m, {})
+            cell = e.get(col[back], "")
+            if m in b and n not in _numbers(cell):
+                cell = (cell + ", " if cell else "") + str(n)
+            elif m not in b:
+                cell = re.sub(r"\s*(,\s*)?\b0*%d\b" % n, "", cell).strip(" ,")
+            e[col[back]] = cell
+
+
+def contradiction(entries, n, fields):
+    """The way from feature n over 'later than' back to itself, or []."""
+    get = lambda x, *kinds: set().union(*[_numbers(entries.get(x, {}).get(name)) for name, kind in fields if kind in kinds] or [set()])
+    stack, seen = [[n]], set()
+    while stack:
+        way = stack.pop()
+        for x in {way[-1]} | get(way[-1], "same"):
+            for m in get(x, "above", "cuts"):
+                if m == n:
+                    return way + [n]
+                if m not in seen:
+                    seen.add(m)
+                    stack.append(way + [m])
+    return []
+
+
+# -------------------------------------------------------------------------
+# Points that look wrong: a height far from the neighbours, a long step within
+# a line, outside the limit of the excavation. Only said, nothing is changed.
+# -------------------------------------------------------------------------
+def outside_by(poly, x, y):
+    """How far a point is outside a polygon [[x, y], ...] in metres, 0 inside."""
+    inside, best = False, None
+    for i in range(len(poly)):
+        (x1, y1), (x2, y2) = poly[i - 1], poly[i]
+        if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / (y2 - y1) + x1:
+            inside = not inside
+        dx, dy = x2 - x1, y2 - y1
+        l = dx * dx + dy * dy
+        u = max(0.0, min(1.0, ((x - x1) * dx + (y - y1) * dy) / l)) if l else 0.0
+        d = math.hypot(x1 + u * dx - x, y1 + u * dy - y)
+        best = d if best is None else min(best, d)
+    return 0.0 if inside or best is None else best
+
+
+def odd_points(rows, info, s, only=None):
+    """{row: [what looks wrong]} for all rows, or for one (compared with those before it). Long steps
+    are normal between section nails and along the edge of a trench."""
+    P = [(_fnum(r["row"][1]), _fnum(r["row"][2]), _fnum(r["row"][3])) if inf["kind"] != "station" else None for r, inf in zip(rows, info)]
+    out, dh, dl, lim = {}, s.get("warn_dh") or 0, s.get("warn_dl") or 0, (s.get("limit") or {}).get("p") or []
+    near = 3.0                                                       # neighbours: the three nearest within 3 m
+    cells = collections.defaultdict(list)
+    if dh and only is None:
+        for i, p in enumerate(P):
+            if p and p[2]:
+                cells[(int(p[0] // near), int(p[1] // near))].append(i)
+    last = {}
+    for i, p in enumerate(P):
+        d = info[i]["id"]
+        step = None
+        if d and d["category"] in ("line", "polygon"):
+            q = last.get(d["key"])
+            step = P[q] if q is not None and info[q]["id"]["seq"] < d["seq"] else None
+            last[d["key"]] = i
+        if not p or (only is not None and i != only):
+            continue
+        t = []
+        if dh and p[2]:
+            if only is None:
+                cx, cy = int(p[0] // near), int(p[1] // near)
+                cand = [j for a in (-1, 0, 1) for b in (-1, 0, 1) for j in cells.get((cx + a, cy + b), ()) if j != i]
+            else:
+                cand = [j for j in range(i) if P[j] and P[j][2]]
+            n3 = sorted((math.hypot(P[j][0] - p[0], P[j][1] - p[1]), P[j][2]) for j in cand if abs(P[j][0] - p[0]) < near and abs(P[j][1] - p[1]) < near)[:3]
+            if len(n3) == 3:
+                dz = p[2] - sorted(z for _, z in n3)[1]
+                if abs(dz) > dh:
+                    t.append("height %.2f m %s its neighbours" % (abs(dz), "above" if dz > 0 else "below"))
+        if dl and step and d["shape"] not in ("00", "92", "93") and math.hypot(step[0] - p[0], step[1] - p[1]) > dl:
+            t.append("%.2f m from the point before in this line" % math.hypot(step[0] - p[0], step[1] - p[1]))
+        if len(lim) > 2:
+            o = outside_by(lim, p[0], p[1])
+            if o > (s.get("limit_buf") or 0):
+                t.append("%.2f m outside the limit of the excavation" % o)
+        if t:
+            out[i] = t
+    return out
+
+
+def day_checks(d, s):
+    """What to look at before the day ends: [{what, rows}]."""
+    info, rows = d.plan["info"], d.rows
+    two = {r for it in d.plan["items"] if it["k"] == "line" and len(it["p"]) == 2 and CATEGORY.get(it["s"]) == "polygon" for r in it["rows"]}
+    has = lambda txt: [i for i, x in enumerate(info) if any(txt in t for t in x["notes"])]
+    codes = [i for i, r in enumerate(rows) if info[i]["kind"] not in ("station", "other") and not str(r["row"][4]).strip("-")]
+    odd = odd_points(rows, info, s)
+    pick = lambda txt: [i for i, t in sorted(odd.items()) if any(txt in x for x in t)]
+    fixed = {p["name"] for p in s["fixed"]}
+    out = [("No ArchSurv point ID, not drawn in CAD", [i for i, x in enumerate(info) if x["kind"] == "other" and rows[i]["row"][0] not in fixed]),
+           ("Lines or polygons with only one point, not drawn", [i for i, x in enumerate(info) if x["kind"] in ("line", "polygon") and not x.get("geom")]),
+           ("Polygons with only two points, drawn as a line", sorted(two)),
+           ("Gaps in the numbering", has("gap: ")),
+           ("Find or sample numbers used before", has("used")),
+           ("Without a code", codes if len(codes) < len([x for x in info if x["kind"] not in ("station", "other")]) else []),
+           ("Without a height", [i for i, r in enumerate(rows) if info[i]["kind"] != "station" and not _fnum(r["row"][3])]),
+           ("Height far from the neighbours", pick("neighbours")), ("Long step within a line", pick("point before")),
+           ("Outside the limit of the excavation", pick("outside"))]
+    return [{"what": w, "rows": r} for w, r in out if r]
+
+
+# -------------------------------------------------------------------------
+# Backup: the folder of the project as one ZIP, checked after writing. It can
+# be opened again as a project of its own, in a new folder.
+# -------------------------------------------------------------------------
+PICTURES = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".heic", ".heif", ".bmp", ".gif", ".webp", ".cr2", ".cr3", ".nef", ".arw", ".dng", ".orf", ".rw2",
+            ".raf", ".psd", ".mp4", ".mov", ".avi", ".mts", ".m4v", ".mkv")
+BACKUP_NAME = re.compile(r"_\d{4}-\d\d-\d\d_\d{4}\.zip$")
+
+
+def backup_files(folder, target):
+    """-> (files to save, relative; their bytes; pictures left out; their bytes)"""
+    files, size, left, lsize = [], 0, 0, 0
+    skip = os.path.abspath(target) if target else None
+    for base, dirs, names in os.walk(folder):
+        dirs[:] = sorted(x for x in dirs if os.path.abspath(os.path.join(base, x)) != skip)
+        for n in sorted(names):
+            p = os.path.join(base, n)
+            if n.endswith(".tmp") or BACKUP_NAME.search(n) or not os.path.isfile(p):
+                continue
+            b = os.path.getsize(p)
+            if n.lower().endswith(PICTURES):
+                left, lsize = left + 1, lsize + b
+            else:
+                files.append(os.path.relpath(p, folder))
+                size += b
+    return files, size, left, lsize
+
+
+def write_backup(folder, target, name):
+    files, size, left, _ = backup_files(folder, target)
+    path = os.path.join(target, "%s_%s.zip" % (name, time.strftime("%Y-%m-%d_%H%M")))
+    os.makedirs(target, exist_ok=True)
+    tmp = path + ".tmp"
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as z:
+            for f in files:
+                z.write(os.path.join(folder, f), f.replace(os.sep, "/"))
+        with zipfile.ZipFile(tmp) as z:
+            bad = z.testzip()
+            if bad or len(z.namelist()) != len(files):
+                raise ValueError("the backup is damaged (%s) - it was not kept" % (bad or "files missing"))
+        os.replace(tmp, path)
+    except Exception:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+    return path, len(files), size, left
+
+
+def unpack_backup(path, folder):
+    """Unpacks a backup into a new folder named like it -> the project file in it."""
+    try:
+        z = zipfile.ZipFile(path)
+    except (OSError, zipfile.BadZipFile) as e:
+        raise ValueError("%s cannot be opened: %s" % (os.path.basename(path), e))
+    with z:
+        proj = [n for n in z.namelist() if "/" not in n and n.lower().endswith(PROJECT_EXT)]
+        if not proj:
+            raise ValueError("%s is not a backup of an AS4Field project" % os.path.basename(path))
+        name = os.path.splitext(os.path.basename(path))[0]
+        to = os.path.join(os.path.abspath(folder), name)
+        if os.path.exists(to):
+            raise ValueError("the folder %s exists already - choose another place" % to)
+        for n in z.namelist():
+            if n.startswith(("/", "\\")) or ".." in re.split(r"[\\/]", n) or ":" in n:
+                raise ValueError("%s has a file with a wrong path (%s)" % (os.path.basename(path), n))
+        z.extractall(to)
+    main = [n for n in proj if name.startswith(os.path.splitext(n)[0])]      # beside it there may be the version of another computer
+    return os.path.join(to, max(main or proj, key=len))
 
 # -------------------------------------------------------------------------
 # Coordinate systems known without internet (others: looked up at epsg.io)
@@ -7465,7 +8080,32 @@ DEFAULTS = {
     "db_secret": "", "db_colors": {"col": "", "map": {}, "direct": False},
     # code typed in AS4Field for measurements that come without one
     "live_code": "",
+    "rproto": "",            # command language the instrument answered last (gsi, geocom)
+    "ask_target": True,      # while recording, read reflector height and prism / no prism from it every few seconds
+    # known points of the excavation, find and sample numbers (all: used once in the excavation, feature, off),
+    # tolerance of a station check in mm
+    "fixed": [], "num_scope": "all", "check_tol": 10,
+    # points that look wrong: height against the neighbours, step within a line (m, 0: off), limit of the excavation
+    "warn_dh": 1.5, "warn_dl": 5.0, "limit": {}, "limit_buf": 1.0,
+    # feature sheet (SQLite file, made with the first entry), its fields [name, kind], the additions to finds
+    "sheet": "", "sheet_fields": SHEET_FIELDS, "find_fields": FIND_FIELDS,
+    # points to stake out (note: when and how well it was done), and the grids some of them belong to
+    "stake": [], "grids": {},
+    # columns of the feature sheet and the database go into GeoPackage, Shapefiles and GeoJSON too (asked at each export, kept for the end of the day)
+    "export_cols": True,
+    # end of the day: what is done, where the backup goes
+    "day_do": {"transfer": True, "report": True, "gpkg": False, "dxf": False, "shp": False, "backup": True}, "backup_dir": "",
+    "print": {"paper": "A4", "land": True, "scale": 50, "title": ""},
+    # while measuring: sounds, quick buttons and their shape types, the key that measures
+    "sounds": True, "quick": True, "quick_types": "03 02 01 71", "meas_key": "",
+    # the open project, the last ones, the values to go back to when it is closed, passwords per project
+    "project": "", "projects": [], "base": {}, "db_secrets": {},
+    # instruments saved under a name on this computer
+    "instruments": {}, "instrument": "",
 }
+PRIVATE_KEYS = ("base", "db_secret", "db_secrets")            # never sent to the page
+# changed by their own functions only, not by the page's settings
+LOCKED_KEYS = ("layers", "sheet", "sheet_fields", "find_fields", "crs_cache", "master_days", "project", "projects", "instruments", "instrument", "rproto") + PRIVATE_KEYS
 
 
 def load_settings(path):
@@ -7553,14 +8193,25 @@ class App(object):
         self.raw = collections.deque(maxlen=150)
         self.last = None                            # last measurement info
         self.dbt = None                             # the joined database table (DbTable)
+        self.sheet = self.table = None              # the feature sheet; the joined table with the sheet's columns
+        self.stake = self.staked = None             # the point being staked out; its last measurement
+        self.known = {}                             # features, letters and numbers of the other days
         self.db_error = ""
         self._db_pw = None
         self._save_timer = None
-        if self.s.get("dataset") and os.path.exists(self.s["dataset"]):
-            try:
-                self.open_dataset(self.s["dataset"], quiet=True)
-            except Exception as exc:
-                self.note("warn", "could not open %s: %s" % (self.s["dataset"], exc))
+        self._rproto = None                         # command language of the instrument (gsi, geocom, none)
+        self._trid = 0                              # number of the last GeoCOM command, the answer carries it too
+        self._rc_noted = False
+        self._st_wait = False                       # a known point waits for a measurement released on the instrument
+        self._project_text = ""                     # the project file as it was read or written last
+        self.check = None                           # the last check of the station on a fixed point
+        self._chk_n = 0                             # points in the file at the last good check, or when the station was set
+        self._hr_own = False                        # the reflector height was typed here, the instrument does not have it yet
+        self._ask_hr = self._ask_edm = True         # the instrument tells its reflector height, its EDM mode when asked
+        self.target = {"src": "", "t": "", "edm": ""}     # the reflector height: from the instrument, typed, "" as last time; when; measured on a prism, tape, none
+        self._edm_at = 0                            # when the EDM mode was heard of last
+        self.active = time.time()                   # when somebody last measured or did something in the window
+        self._st_ok = False                         # the station in use was set, or confirmed, for this survey file
         if self.s.get("map_src") == "wms":         # 0.1.x: the WMS was a map - now it is a data layer
             if self.s.get("wms_url"):
                 self.s["layers"].append({"url": self.s["wms_url"], "kind": "wms", "on": False, "path": self.s["wms_url"],
@@ -7576,6 +8227,23 @@ class App(object):
                 self.s["map_src"] = "osm"
         if self.s.get("map_src") in ("bmgrau", "wfmzk", "wlb"):     # 0.7.2 / 0.8.0 only
             self.s["map_src"] = "osm"
+        if self.s["project"]:
+            try:
+                self.s.update(read_project(self.s["project"]))
+                self._project_text = project_text(self.s, self.s["project"])
+            except ValueError as exc:
+                self.note("error", "%s - going on without a project" % exc)
+                self.s.update(dict({k: DEFAULTS[k] for k in PROJECT_KEYS}, **self.s["base"]), project="")
+        self._load_content()
+
+    def _load_content(self):
+        """The feature sheet, the survey file and the background data of the settings."""
+        self.open_sheet()
+        if self.s.get("dataset") and os.path.exists(self.s["dataset"]):
+            try:
+                self.open_dataset(self.s["dataset"], quiet=True)
+            except Exception as exc:
+                self.note("warn", "could not open %s: %s" % (self.s["dataset"], exc))
         for ent in list(self.s.get("layers", [])):
             try:
                 if ent.get("url"):
@@ -7625,28 +8293,545 @@ class App(object):
             print("[error] %s" % text)
 
     def save(self, later=False):
+        if self._save_timer:
+            self._save_timer.cancel()
+            self._save_timer = None
         if later:
-            if self._save_timer:
-                self._save_timer.cancel()
-            self._save_timer = threading.Timer(1.0, lambda: save_settings(self.s, self.settings_path))
+            self._save_timer = threading.Timer(1.0, self.save)
             self._save_timer.daemon = True
             self._save_timer.start()
-        else:
+            return
+        with self.lock:
+            ins = self.s["instruments"].get(self.s["instrument"])
+            if ins is not None and self.s["source"] != "replay":
+                ins.update({k: self.s[k] for k in INSTRUMENT_KEYS})
             save_settings(self.s, self.settings_path)
+            if self.s["project"]:
+                self._save_project()
+
+    # -- projects ----------------------------------------------------------------------------
+    def _save_project(self):
+        """Writes the project file if something in it changed. If it was changed by somebody else
+        meanwhile, theirs is kept beside it under another name, and said so."""
+        path = self.s["project"]
+        text = project_text(self.s, path)
+        if text == self._project_text:
+            return
+        try:
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as fh:
+                    there = fh.read()
+                if self._project_text and there != self._project_text and there != text:
+                    other = "%s_other_%s%s" % (path[:-len(PROJECT_EXT)], time.strftime("%Y%m%d_%H%M%S"), PROJECT_EXT)
+                    os.replace(path, other)
+                    self.note("error", "The project was also changed elsewhere (open on two computers?). The other version is kept as %s" % os.path.basename(other))
+            _write_atomic(path, text, "utf-8")
+            self._project_text = text
+        except OSError as exc:
+            self.note("error", "the project file could not be written: %s" % exc)
+
+    def _switch(self, path, values):
+        """Leaves the open project (or the settings without one) and takes over other values."""
+        with self.lock:
+            if self.source is not None:
+                raise ValueError("stop recording first")
+        self.save()
+        with self.lock:
+            s = self.s
+            if s["db_secret"] or s["project"] in s["db_secrets"]:
+                s["db_secrets"][s["project"]] = s["db_secret"]
+            if not s["project"]:
+                s["base"] = json.loads(json.dumps({k: s[k] for k in PROJECT_KEYS}))
+            if self.dataset:
+                self.dataset.close()
+            self.dataset = self.dbt = self.last = self.check = self._db_pw = self.stake = self.staked = None
+            self.db_error, self._st_ok, self._project_text = "", False, ""
+            self.layers.clear()
+            s.update(values)
+            s["project"], s["db_secret"] = path, s["db_secrets"].get(path, "")
+            if path:
+                s["projects"] = ([path] + [p for p in s["projects"] if p != path])[:10]
+        self._load_content()
+        self.load_db_file()
+        self.save()
+        self.publish("reload", {})
+
+    def open_project(self, path):
+        path = os.path.abspath(path)
+        if path == self.s["project"]:
+            return
+        self._switch(path, read_project(path))
+        self.note("info", "project %s opened" % os.path.basename(path)[:-len(PROJECT_EXT)])
+
+    def new_project(self, folder, name, empty=False):
+        """NAME.as4project in the folder, with the present settings or empty ones. New survey
+        files go into this folder."""
+        name = re.sub(r'[\\/:*?"<>|]+', "_", str(name or "")).strip(" .")
+        if not name or not str(folder or "").strip():
+            raise ValueError("a project needs a name and a folder")
+        folder = self.full_folder(folder)
+        path = os.path.join(folder, name + PROJECT_EXT)
+        if os.path.exists(path):
+            raise ValueError("%s exists already - open it instead" % os.path.basename(path))
+        os.makedirs(folder, exist_ok=True)
+        src = DEFAULTS if empty else self.s
+        values = json.loads(json.dumps({k: src[k] for k in PROJECT_KEYS}))
+        values["out_dir"] = folder
+        if self.s["project"]:                         # every project has its own feature sheet
+            values["sheet"] = ""
+        elif not empty and self.sheet and os.path.exists(self.sheet.path):      # what was written without a project goes along
+            values["sheet"] = self.sheet.path
+        self._switch(path, values)
+        self.note("info", "project %s created in %s" % (name, folder))
+
+    def close_project(self):
+        if self.s["project"]:
+            self._switch("", dict({k: DEFAULTS[k] for k in PROJECT_KEYS}, **self.s["base"]))
+
+    # -- instruments saved on this computer ----------------------------------------------------
+    def use_instrument(self, name):
+        if name and name not in self.s["instruments"]:
+            raise ValueError("no instrument %s" % name)
+        self.save()                                  # the one in use keeps its last settings
+        with self.lock:
+            if self.source is not None:
+                raise ValueError("stop recording first")
+            self.s["instrument"] = name
+        self.update_settings({k: v for k, v in self.s["instruments"].get(name, {}).items()})
+        self.s["rproto"] = self.s["instruments"].get(name, {}).get("rproto", "")
+        self.save()
+        self.publish("dataset", self.snapshot())
+
+    def save_instrument(self, name):
+        name = str(name or "").strip()[:60]
+        if not name:
+            raise ValueError("the instrument needs a name")
+        with self.lock:
+            self.s["instruments"][name] = {k: self.s[k] for k in INSTRUMENT_KEYS}
+            self.s["instrument"] = name
+        self.save()
+        self.publish("dataset", self.snapshot())
+
+    def instrument_file(self, path, write):
+        """The instrument in use into a file, or one from a file into the list, for another computer."""
+        if write:
+            name = self.s["instrument"]
+            if name not in self.s["instruments"]:
+                raise ValueError("save the instrument under a name first")
+            self.save()
+            _write_atomic(path, json.dumps({"as4field_instrument": 1, "name": name, "settings": self.s["instruments"][name]}, indent=1, ensure_ascii=False), "utf-8")
+            return name
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                d = json.load(fh)
+            name, new = str(d["name"]).strip()[:60], {k: v for k, v in d["settings"].items() if k in INSTRUMENT_KEYS and isinstance(v, (str, int, float))}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            name = ""
+        if not name:
+            raise ValueError("%s is not an instrument saved by AS4Field" % os.path.basename(path))
+        if self.source is not None:
+            raise ValueError("stop recording first")
+        self.save()                                  # the one in use keeps its last settings
+        with self.lock:
+            self.s["instrument"] = ""
+            self.s["instruments"][name] = dict({k: DEFAULTS[k] for k in INSTRUMENT_KEYS}, **new)
+        self.use_instrument(name)
+        return name
+
+    def remove_instrument(self, name):
+        with self.lock:
+            self.s["instruments"].pop(name, None)
+            if self.s["instrument"] == name:
+                self.s["instrument"] = ""
+        self.save()
+        self.publish("dataset", self.snapshot())
+
+    # -- numbers of finds and samples ---------------------------------------------------------
+    def other_lists(self, d):
+        """The point lists of the other days as (name, rows): in the folder of the open project and the
+        master file, without the survey file d and its block there."""
+        files = []
+        if self.s["project"] and os.path.isdir(self.s["out_dir"]):
+            files = sorted(os.path.join(self.s["out_dir"], f) for f in os.listdir(self.s["out_dir"]) if f.lower().endswith("_as4.csv"))
+        m = self.s.get("master")
+        for p in files + ([m] if m and m not in files else []):
+            if d and os.path.abspath(p) in (d.csv_path, d.path):
+                continue
+            try:
+                rows = read_as4_csv(p)
+            except (OSError, ValueError):
+                continue
+            rec = self.s["master_days"].get(d.path) if d and p == m else None
+            if rec:
+                del rows[rec["start"]:rec["start"] + rec["count"]]
+            yield re.sub(r"(_as4)?\.csv$", "", os.path.basename(p), flags=re.I), rows
+
+    def other_numbers(self, d):
+        """What the other days have used: find and sample numbers {key: (pid, x, y, file)} (returned);
+        the features and the letters of their lines go into self.known."""
+        scope, out, feats, letters = self.s["num_scope"], {}, set(), collections.defaultdict(set)
+        for name, rows in self.other_lists(d):
+            for r in rows:
+                q = parse_as4(r[0])
+                if q:
+                    feats.add(int(q["feature"]))
+                    if q["category"] in ("line", "polygon"):
+                        letters[q["feature"], q["shape"]].add(q["letter"])
+                    if q["shape"] in NUMBERED and scope != "off":
+                        out.setdefault(_number_key(scope, q), (r[0], _fnum(r[1]), _fnum(r[2]), name))
+        self.known = {"feats": feats, "letters": letters}
+        return out
+
+    def next_point(self, np_):
+        """The next point with the running number that is free: finds and samples by their numbers in
+        the excavation, everything else goes on after the last one of the same name in this file.
+        new "feature": the next free feature number; "line": the next free letter."""
+        new = (np_ or {}).get("new")
+        if new:
+            np_ = self.free_name(new)
+        np_ = dict(self.s["next_pt"], **{k: v for k, v in (np_ or {}).items() if k in ("f", "c", "s")})
+        d, f, s = self.dataset, str(np_["f"]).strip(), np_["s"]
+        feat = str(int(f)).rjust(4, "0") if f.isdigit() else ""
+        scope, last, infos = self.s["num_scope"], 0, [x["id"] for x in d.plan["info"] if x["id"]] if d and d.plan else []
+        if s in NUMBERED and scope != "off":
+            same = [q["seq"] for q in infos if q["shape"] == s and (scope == "all" or q["feature"] == feat)]
+            same += [k[1] for k in d.others if k[0] == s and (scope == "all" or k[2] == feat)] if d else []
+            last = max(same or [0])
+        else:
+            for q in infos:
+                if (q["feature"], q["letter"], q["shape"]) == (feat, np_["c"], s):
+                    last = q["seq"]
+        np_["n"] = last + 1
+        np_["w"] = max(int(np_.get("w") or 3), len(str(np_["n"])))
+        self.s["next_pt"] = np_
+        self.save(later=True)
+        self.publish("nextpt", np_)
+        return np_
+
+    def public(self):
+        return {k: v for k, v in self.s.items() if k not in PRIVATE_KEYS}
+
+    def free_name(self, new):
+        """The next free feature number, or the next free letter for a line of the feature."""
+        np_, ids = self.s["next_pt"], [x["id"] for x in self.dataset.plan["info"] if x["id"]] if self.dataset and self.dataset.plan else []
+        if new == "feature":
+            used = sorted({int(q["feature"]) for q in ids} | self.known.get("feats", set()) | set(self.table.by if self.table else ()))
+            while len(used) > 1 and used[-1] - used[-2] > 500:            # a number far beyond the others is no running number
+                used.pop()
+            return {"f": str(used[-1] + 1 if used else 1), "c": "A"}
+        feat = str(np_["f"]).strip().lstrip("0").rjust(4, "0")
+        used = {q["letter"] for q in ids if q["feature"] == feat and q["shape"] == np_["s"]} | self.known.get("letters", {}).get((feat, np_["s"]), set())
+        free = [c for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if c > max(used or ["@"])] or [c for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if c not in used]
+        if not free:
+            raise ValueError("all letters of feature %s are used for this shape type" % np_["f"])
+        return {"c": free[0]}
+
+    # -- feature sheet, additions to finds ---------------------------------------------------------
+    def sheet_path(self):
+        """NAME_features.sqlite beside the project; without a project AS4_features.sqlite in the folder of the survey file."""
+        p, d = self.s["project"], self.dataset
+        if p:
+            return self.s["sheet"] or p[:-len(PROJECT_EXT)] + "_features.sqlite"
+        return os.path.join(d.folder if d else self.s["out_dir"], "AS4_features.sqlite")
+
+    def follow_sheet(self):
+        """Another survey file without a project: the feature sheet of its folder."""
+        if self.sheet is None or self.sheet.path != self.sheet_path():
+            self.open_sheet()
+            self.publish("db", {})
+
+    def open_sheet(self):
+        try:
+            self.sheet = Sheet(self.sheet_path())
+        except ValueError as e:
+            self.sheet = None
+            self.note("error", str(e))
+        self.join()
+
+    def join(self):
+        """The joined table with the columns of the feature sheet: what layer names, colours and the
+        information in the plan use. A cell that the table has filled wins."""
+        t, f = self.dbt, self.sheet.data["features"] if self.sheet else {}
+        cols = [n for n, _ in self.s["sheet_fields"]] + [c for c in (self.sheet.cols["features"] if self.sheet else []) if c not in {n for n, _ in self.s["sheet_fields"]}]
+        if t is None:
+            self.table = DbTable(["Feature"] + cols, [[str(n)] + [e.get(c, "") for c in cols] for n, e in sorted(f.items())], "", "Feature")
+            return
+        more = [c for c in cols if c not in t.headers]
+        k = t.headers.index(t.key) if t.key in t.headers else -1
+        rows, done = [], set()
+        for r in t.rows:
+            n = db_key_number(r[k]) if k >= 0 else None
+            e = f.get(n, {})
+            done.add(n)
+            rows.append([v or e.get(h, "") for h, v in zip(t.headers, r)] + [e.get(c, "") for c in more])
+        for n in sorted(set(f) - done):
+            rows.append([str(n) if i == k else f[n].get(h, "") for i, h in enumerate(t.headers)] + [f[n].get(c, "") for c in more])
+        self.table = DbTable(t.headers + more, rows, t.info, t.key)
+
+    def sheet_state(self):
+        used = collections.Counter(c for e in self.sheet.data["finds"].values() for c in e) if self.sheet else {}
+        return {"fields": self.s["sheet_fields"], "find_fields": self.s["find_fields"], "find_used": used,
+                "features": {str(n): e for n, e in self.sheet.data["features"].items()} if self.sheet else {}, "path": self.sheet.path if self.sheet else ""}
+
+    def _sheet_change(self, table, fn):
+        with self.lock:
+            self.follow_sheet()
+            if self.sheet is None:
+                raise ValueError("the feature sheet cannot be read - see Messages")
+            self.sheet.change(table, [n for n, _ in self.s["sheet_fields"]] if table == "features" else self.s["find_fields"], fn)
+            if self.s["project"]:
+                self.s["sheet"] = self.sheet.path
+            self.join()
+        self.save(later=True)
+        self.publish("db", {})
+
+    def sheet_save(self, n, values):
+        n, fields = int(n), self.s["sheet_fields"]
+        names = {f for f, _ in fields}
+        values = {k: str(v or "").strip() for k, v in (values or {}).items() if k in names}
+        self._sheet_change("features", lambda e: relate(e, n, values, fields))
+        way = contradiction(self.sheet.data["features"], n, fields)
+        return "Contradiction: " + " later than ".join(str(x) for x in way) if way else ""
+
+    def sheet_fields(self, fields, finds):
+        """Other fields: [{name, kind, old}] - old: the name before, so that its entries move along."""
+        new = [[str(f.get("name") or "").strip(), f.get("kind") if f.get("kind") in FIELD_KINDS else "text"] for f in fields or []]
+        fnew = [str(f.get("name") or "").strip() for f in finds or []]
+        check_fields([n for n, _ in new])
+        check_fields(fnew)
+
+        def move(spec, names):
+            ren = {f["old"]: n for f, n in zip(spec, names) if f.get("old")}
+
+            def fn(entries):
+                for k, e in entries.items():
+                    entries[k] = {ren[c]: v for c, v in e.items() if c in ren}
+            return fn
+        if self.sheet and os.path.exists(self.sheet.path):
+            a, b = move(fields or [], [n for n, _ in new]), move(finds or [], fnew)
+            self.s["sheet_fields"], self.s["find_fields"] = new, fnew
+            self._sheet_change("features", a)
+            self._sheet_change("finds", b)
+        else:
+            self.s["sheet_fields"], self.s["find_fields"] = new, fnew
+            self.join()
+            self.save()
+            self.publish("db", {})
+        self.publish("dataset", self.snapshot())
+
+    def finds(self):
+        """The finds and samples of all days, with what was added to them."""
+        d, seen, out = self.dataset, set(), []
+        add = self.sheet.data["finds"] if self.sheet else {}
+        for name, rows in ([(d.name, [r["row"] for r in d.rows])] if d else []) + list(self.other_lists(d)):
+            day = re.search(r"(20\d\d)[-_]?(\d\d)[-_]?(\d\d)", name)
+            for i, r in enumerate(rows):
+                q = parse_as4(r[0])
+                if not q or q["shape"] not in NUMBERED or (r[0], r[1], r[2]) in seen:
+                    continue
+                seen.add((r[0], r[1], r[2]))
+                out.append({"id": r[0], "kind": NUMBERED[q["shape"]], "n": q["seq"], "f": int(q["feature"]), "mat": q["detail"], "e": r[1], "nn": r[2], "h": r[3],
+                            "code": norm_code(r[4]), "file": name, "day": "-".join(day.groups()) if day else "", "row": i if d and name == d.name else None, "add": add.get(r[0], {})})
+        return sorted(out, key=lambda x: (x["kind"], x["n"], x["f"]))
+
+    def find_save(self, pid, values):
+        names = set(self.s["find_fields"])
+        values = {k: str(v or "").strip() for k, v in (values or {}).items() if k in names}
+        self._sheet_change("finds", lambda e: e.update({pid: dict(e.get(pid, {}), **values)}))
+
+    def feature_columns(self, short):
+        """The columns of the features for an export: of the feature sheet and the database, without the empty ones and
+        those hidden in the table Features. short: Shapefiles. -> ([name], {feature: {name: text}})"""
+        t, hidden = self.table, set((self.s["ui"].get("dbcols") or {}).get("hidden") or [])
+        used = {c for r in t.by.values() for c, v in zip(t.headers, r) if v} if t else ()
+        cols = [c for c in t.headers if c != t.key and c in used and c not in hidden] if t else []
+        names, data, other = extra_columns(cols, {n: dict(zip(t.headers, r)) for n, r in t.by.items()} if t else {}, short)
+        if other:
+            self.note("info", "column names in the export: " + ", ".join("%s → %s" % x for x in other.items()))
+        if short and any(len(v.encode("utf-8")) > 254 for e in data.values() for v in e.values()):
+            self.note("warn", "Shapefiles hold at most 254 characters per field: longer texts are cut. The GeoPackage has them whole.")
+        return names, data
+
+    def write_table(self, what):
+        """The feature sheet or the list of finds and samples as a table for a spreadsheet."""
+        if what == "features":
+            cols = ["Feature"] + [n for n, _ in self.s["sheet_fields"]]
+            rows = [[n] + [e.get(c, "") for c in cols[1:]] for n, e in sorted(self.sheet.data["features"].items())] if self.sheet else []
+        else:
+            cols = ["Kind", "No", "Feature", "Point_ID", "Letter means", "E", "N", "H", "Code", "Date", "File"] + self.s["find_fields"]
+            rows = [[x["kind"], x["n"], x["f"], x["id"], x["mat"], x["e"], x["nn"], x["h"], x["code"], x["day"], x["file"]] + [x["add"].get(c, "") for c in self.s["find_fields"]]
+                    for x in self.finds()]
+        if not rows:
+            raise ValueError("nothing to save yet")
+        p = self.s["project"]
+        path = (p[:-len(PROJECT_EXT)] if p else os.path.join(self.dataset.folder if self.dataset else self.s["out_dir"], "AS4")) + "_%s.csv" % what
+        text = io.StringIO()
+        csv.writer(text, delimiter=";", lineterminator="\r\n").writerows([cols] + rows)
+        _write_atomic(path, text.getvalue(), "utf-8-sig")
+        return path
+
+    # -- end of the day --------------------------------------------------------------------------
+    def day_state(self):
+        d = self.dataset
+        if not d:
+            raise ValueError("no survey file open")
+        res = {"checks": day_checks(d, self.s), "n": len(d.rows), "backup": None}
+        if self.s["project"]:
+            root = os.path.dirname(self.s["project"])
+            files, size, left, lsize = backup_files(root, self.s["backup_dir"])
+            used = [e["path"] for e in self.s["layers"] if e.get("path") and not e.get("url")] + [self.s["cad_settings"], self.s["master"], (self.s["db"] or {}).get("path")]
+            res["backup"] = {"n": len(files), "size": size, "left": left, "lsize": lsize,
+                             "outside": sorted({os.path.basename(p) for p in used if p and not _into_project(p, root).startswith("./")})}
+        return res
+
+    def day_end(self):
+        """Does what is chosen for the end of the day -> [[done, text]]"""
+        do, out = self.s["day_do"], []
+        if not self.dataset or not self.dataset.rows:
+            raise ValueError("no measurements in the survey file")
+
+        def step(fn):
+            try:
+                out.append([True, fn()])
+            except (ValueError, OSError) as e:
+                out.append([False, str(e)])
+        if do.get("transfer") and self.s["master"] and (self.master_status() or {}).get("state") != "self":
+            step(lambda: "Master file: " + self.transfer())
+        for f in ("gpkg", "dxf", "shp"):
+            if do.get(f):
+                step(lambda: "Saved: " + os.path.basename(self.export(f)))
+        if do.get("report"):
+            step(lambda: "Report: " + os.path.basename(self.write_report()))
+        if do.get("backup") and self.s["project"]:
+            step(self.backup)
+        for ok, t in out:
+            self.note("info" if ok else "error", t)
+        return out
+
+    def backup(self):
+        if not self.s["project"]:
+            raise ValueError("Backup: only for a project (button with the folder at the top)")
+        if not self.s["backup_dir"]:
+            raise ValueError("Backup: choose a place for it first")
+        if not os.path.isabs(self.s["backup_dir"]):
+            raise ValueError("Backup: the place needs its whole path (Browse)")
+        self.save()
+        path, n, size, left = write_backup(os.path.dirname(self.s["project"]), self.s["backup_dir"], os.path.basename(self.s["project"])[:-len(PROJECT_EXT)])
+        return "Backup: %s, %d files, %.1f MB, read again and complete%s" % (os.path.basename(path), n, size / 1e6, "; %d photo%s or video%s of the folder left out" % (left, *["" if left == 1 else "s"] * 2) if left else "")
+
+    def write_report(self):
+        d = self.dataset
+        ids = [x["id"] for x in d.plan["info"] if x["id"]]
+        feats = sorted({int(q["feature"]) for q in ids})
+        kinds = collections.Counter(q["shape_name"] for q in ids)
+        L = [("Survey file", os.path.basename(d.path)), ("Written", time.strftime("%Y-%m-%d %H:%M")),
+             ("Measurements", "%d: %s" % (len(d.rows), ", ".join("%d %s" % (n, k) for k, n in kinds.most_common()))), ("Features", "%d: %s" % (len(feats), ", ".join(map(str, feats))))]
+        if self.s["project"]:
+            L.insert(0, ("Project", os.path.basename(self.s["project"])[:-len(PROJECT_EXT)]))
+        if self.known.get("feats"):
+            new = [f for f in feats if f not in self.known["feats"]]
+            L.append(("  new today", "%d: %s" % (len(new), ", ".join(map(str, new)))))
+        for s, k in NUMBERED.items():
+            x = sorted({(q["seq"], int(q["feature"])) for q in ids if q["shape"] == s})
+            if x:
+                L.append((k.capitalize() + "s", "%d: %s" % (len(x), ", ".join("no. %d (%d)" % p for p in x))))
+        out = ["AS4Field - report of the day", ""] + ["%-14s%s" % p for p in L]
+        log = os.path.splitext(d.path)[0] + "_stations.csv"
+        if os.path.exists(log):
+            out += ["", "Stations, checks, staking out (E, N, H; differences in mm, known minus measured)"]
+            for r in csv.DictReader(read_text_lines(log)):
+                out.append("  %s  %-12s %-8s %-10s %s %s %s  dE %s dN %s dH %s  %s" % (r["time"], r["kind"], r["station"], r["point"], r["E"], r["N"], r["H"], r["dE_mm"] or "-", r["dN_mm"] or "-", r["dH_mm"] or "-", r["remark"]))
+        checks = day_checks(d, self.s)
+        out += ["", "To look at" if checks else "Nothing to look at was found"]
+        for c in checks:
+            names = [d.rows[i]["row"][0] for i in c["rows"]]
+            out.append("  %s: %d (%s%s)" % (c["what"], len(names), ", ".join(names[:12]), ", ..." if len(names) > 12 else ""))
+        path = os.path.splitext(d.path)[0] + "_report.txt"
+        _write_atomic(path, "\n".join(out) + "\n", "utf-8")
+        return path
+
+    def restore(self, path, folder):
+        with self.lock:
+            if self.source is not None:
+                raise ValueError("stop recording first")
+        self.open_project(unpack_backup(path, self.full_folder(folder)))
+
+    # -- staking out -----------------------------------------------------------------------------
+    def stake_aim(self, name):
+        """Takes a point of the list as the target, or ends it (no name). While there is a target,
+        nothing that is measured goes into the survey file."""
+        with self.lock:
+            if not name:
+                self.stake = self.staked = None
+                if self._st_wait == "stake":
+                    self._st_wait = False
+                return None
+            if (self.s.get("rstation") or {}).get("E") is None or self.s["rstation"].get("use") is False:
+                raise ValueError("set a station in AS4Field first (Station tab)")
+            if self._st_wait and self._st_wait != "stake":
+                raise ValueError("another point is still being measured")
+            t = [p for p in self.s["stake"] if p["name"] == name]
+            if not t:
+                raise ValueError("%s is not in the list" % name)
+            self.stake, self.staked, self._st_wait = t[0], None, "stake"
+            return self.stake_info()
+
+    def stake_info(self):
+        """Target, where the circle has to read, and how far the last measurement is from it, as seen from the instrument."""
+        st, t = self.s.get("rstation") or {}, self.stake
+        if not t or st.get("E") is None:
+            return None
+        de, dn = t["E"] - st["E"], t["N"] - st["N"]
+        hd = math.hypot(de, dn)
+        r = {"name": t["name"], "E": t["E"], "N": t["N"], "H": t["H"], "hd": hd, "hz": (math.atan2(de, dn) - st["ori"]) % (2 * math.pi)}
+        if self.staked and hd:
+            e, n, h = self.staked
+            ue, un, me, mn = de / hd, dn / hd, e - t["E"], n - t["N"]
+            r.update(m=[e, n, h], back=me * ue + mn * un, right=me * un - mn * ue, dl=math.hypot(me, mn), up=None if t["H"] is None else t["H"] - h)
+        return r
+
+    def stake_measure(self):
+        """Measures while staking out; the point is only compared, not recorded."""
+        if not self.stake:
+            raise ValueError("choose a point to stake out first")
+        try:
+            p = self.ask_polar()
+        except NoRemote:
+            return {"wait": True}
+        self.staked = polar_point(self.s["rstation"], *p, hr=float(self.s.get("target_h") or 0.0))
+        return self.stake_info()
+
+    def stake_done(self):
+        """The point is marked: noted in the list and in the station log -> the next one to do."""
+        r = self.stake_info()
+        if not r or "m" not in r:
+            raise ValueError("measure the point first")
+        e, n, h = r["m"]
+        self.log_station([{"kind": "stake-out", "station": self.s["rstation"].get("name"), "point": r["name"], "E": e, "N": n, "H": h, "dE_mm": (r["E"] - e) * 1000,
+                           "dN_mm": (r["N"] - n) * 1000, "dH_mm": None if r["up"] is None else r["up"] * 1000, "dL_mm": r["dl"] * 1000,
+                           "reflector_height": float(self.s.get("target_h") or 0.0)}])
+        for p in self.s["stake"]:
+            if p["name"] == r["name"]:
+                p["note"] = "%s, %d mm off" % (time.strftime("%Y-%m-%d %H:%M"), round(r["dl"] * 1000))
+        self.save(later=True)
+        left = [p["name"] for p in self.s["stake"] if not p["note"]]
+        return {"stake": self.s["stake"], "next": left[0] if left else ""}
 
     # -- state ---------------------------------------------------------------------------
     def snapshot(self):
         with self.lock:
             d = self.dataset
             return {
-                "version": AS4FV_VERSION, "settings": self.s, "state": self.state, "state_msg": self.state_msg,
+                "version": AS4FV_VERSION, "settings": self.public(), "state": self.state, "state_msg": self.state_msg,
                 "running": self.source is not None,
                 "dataset": {"path": d.path, "csv": d.csv_path, "name": d.name, "kind": d.kind, "folder": d.folder,
                             "fmt_label": FORMAT_LABEL.get(d.fmt, d.fmt), "v": d.version, "n": len(d.rows),
                             "undo": len(d.history), "master": self.master_status()} if d else None,
                 "style": self.style(),
                 "log": list(self.log)[:120], "raw": list(self.raw)[:80], "last": self.last,
-                "layers": self.layer_list(), "remote": isinstance(self.source, SerialSource), "shapes": SHAPE_NAMES, "pyserial": _has_module("serial"), "platform": sys.platform, "python": sys.executable,
+                "layers": self.layer_list(), "remote": isinstance(self.source, SerialSource),
+                "target": self.target_state(),
+                "old_station": bool(self.old_station()), "check": self.check, "stake": self.stake_info(), "lines": [k for k, v in CATEGORY.items() if v in ("line", "polygon")], "shapes": SHAPE_NAMES, "pyserial": _has_module("serial"), "platform": sys.platform, "python": sys.executable, "settings_path": self.settings_path,
             }
 
     def plan(self):
@@ -7656,7 +8841,7 @@ class App(object):
                 return {"v": 0, "rows": [], "items": [], "info": [], "bounds": None}
             p = d.plan
             return {"v": d.version, "name": d.name, "kind": d.kind, "rows": [r["row"] for r in d.rows],
-                    "src": [r.get("source", "") for r in d.rows], "editable": d.fmt != "idx", "can_add": d.fmt == "gsi",
+                    "src": [r.get("source", "") for r in d.rows], "editable": d.fmt != "idx", "can_add": d.fmt in ("gsi", "list", "text"),
                     "manual": [i for i, r in enumerate(d.rows) if r.get("manual")],
                     "items": p["items"], "info": p["info"], "bounds": p["bounds"], "counts": p["counts"],
                     "elev": {f: [round(e[0], 3), round(e[1], 3)] for f, e in (p.get("elev") or {}).items() if e},
@@ -7677,7 +8862,7 @@ class App(object):
     def update_settings(self, new):
         with self.lock:
             for k, v in new.items():
-                if k not in DEFAULTS or k in ("layers", "crs_cache", "master_days"):
+                if k not in DEFAULTS or k in LOCKED_KEYS:
                     continue
                 dv = DEFAULTS[k]
                 if isinstance(dv, list) and k == "tile_sources":
@@ -7685,10 +8870,22 @@ class App(object):
                         continue
                     v = [{"name": str(t.get("name") or "Own tile service")[:60], "url": str(t.get("url") or "")}
                          for t in v if isinstance(t, dict) and re.match(r"^https?://", str(t.get("url") or ""))]
+                elif k in ("fixed", "stake"):
+                    v = clean_fixed(v)
+                    if k == "stake" and self.stake:              # the target may have moved with its grid, or be gone
+                        t = [p for p in v if p["name"] == self.stake["name"]]
+                        if not t or any(t[0][c] != self.stake[c] for c in "ENH"):
+                            self.staked = None
+                        self.stake = t[0] if t else None
+                        self._st_wait = self._st_wait if t or self._st_wait != "stake" else False
+                elif k == "grids":
+                    v = clean_grids(v)
+                elif k == "limit":
+                    v = clean_limit(v)
                 elif isinstance(dv, dict):
                     if not isinstance(v, dict):
                         continue
-                    if k in ("layer_names", "db", "next_pt"):
+                    if k in ("layer_names", "db", "next_pt", "day_do", "print"):
                         v = dict(self.s.get(k) or dv, **{a: b for a, b in v.items() if a in dv})
                     elif k == "rstation":      # from the page only: switch the station off / on, or forget it
                         v = dict(self.s.get(k) or {}, use=bool(v.get("use"))) if v and self.s.get(k) else {}
@@ -7712,7 +8909,11 @@ class App(object):
                 self.publish("plan", {"v": self.dataset.version})
         self.save(later=True)
         if "target_h" in new:
-            self.push_height()
+            self._hr_own = True
+            self.tell_target(src="typed")
+            threading.Thread(target=self.push_height, daemon=True).start()
+        if "num_scope" in new:
+            self.renumber()
 
     # -- dataset ----------------------------------------------------------------------------
     def open_dataset(self, path, quiet=False):
@@ -7721,20 +8922,41 @@ class App(object):
                 raise ValueError("stop recording first")
             if self.dataset:
                 self.dataset.close()
+            if self.dataset and os.path.abspath(path) != os.path.abspath(self.dataset.path):
+                self._st_ok = False
             ds = Dataset(path, self.s)
+            ds.others = self.other_numbers(ds)
             ds.load()
-            self.dataset = ds
+            self.dataset, self._chk_n = ds, len(ds.rows)
             self.s["dataset"] = ds.path
             self.last = None
+            self.follow_sheet()
         self.save()
         if not quiet:
             self.note("info", "opened %s (%d points)" % (ds.path, len(ds.rows)))
             self.publish("dataset", self.snapshot())
 
+    def close_dataset(self):
+        """No survey file is open any more; the file itself stays as it is."""
+        with self.lock:
+            if self.source is not None:
+                raise ValueError("stop recording first")
+            if self.dataset:
+                self.dataset.close()
+            self.dataset = self.last = self.check = None
+            self.s["dataset"], self._st_ok = "", False      # a station is asked for again with the next file
+            self.follow_sheet()
+        self.save()
+        self.publish("dataset", self.snapshot())
+
+    def full_folder(self, p):
+        """A folder as typed: a mere name lies in the folder of the survey files."""
+        return os.path.abspath(os.path.join(self.s["out_dir"], os.path.expanduser(str(p or "").strip())))
+
     def new_dataset(self, folder, pattern):
         """NAME.gsi (or .sdr, .raw, .rw5, .txt for the instrument's format) in
         the folder - an existing one is continued."""
-        folder = folder or self.s["out_dir"]
+        folder = self.full_folder(folder)
         if pattern:
             self.s["file_name"] = pattern
         self.s["out_dir"] = folder
@@ -7746,10 +8968,21 @@ class App(object):
         self.open_dataset(path)
 
     # -- recording ----------------------------------------------------------------------------
+    def old_station(self):
+        """The station still in use from before this start or for another survey file, or None."""
+        st = self.s.get("rstation") or {}
+        return st if st.get("E") is not None and st.get("use") is not False and not self._st_ok else None
+
     def start(self):
         with self.lock:
             if self.source is not None:
                 return
+            if self.old_station() and self.s["source"] != "replay":
+                raise ValueError("station %s is from %s - keep it or forget it first" % (self.s["rstation"].get("name"), self.s["rstation"].get("time")))
+            self._rc_noted = self._no87 = False
+            self._st_wait = "stake" if self.stake else False
+            self._ask_hr = self._ask_edm = True
+            self.target = {"src": "typed" if self._hr_own else "", "t": "", "edm": ""}
             self._angles_only = self._zero = 0
             if getattr(self, "_finder", None) and self._finder.is_alive():
                 raise ValueError("still looking for the instrument - wait or stop the search")
@@ -7771,17 +9004,18 @@ class App(object):
             self.new_dataset(s["out_dir"], s["file_name"])
         with self.lock:
             if s["source"] == "serial":
-                self._rproto = None
                 src = SerialSource(self.on_line, self._set_state, s["serial_port"], s["baud"], s["parity"],
                                    s["bytesize"], s["stopbits"], bool(s.get("gsi_ack")), on_talk=self._talk)
             elif s["source"] == "tcp":
                 src = TcpSource(self.on_line, self._set_state, s["tcp_host"], s["tcp_port"])
             else:
                 src = ReplaySource(self.on_line, self._set_state, s["replay_path"], s["replay_interval"])
-            self.source = src
+            self.source, self._rproto = src, None
             self.state, self.state_msg = "connecting", "starting"
         self.note("info", "recording into %s" % self.dataset.path)
         src.start()
+        if isinstance(src, SerialSource):
+            threading.Thread(target=self.watch, args=(src,), daemon=True).start()
         self.publish("dataset", self.snapshot())
 
     def stop(self):
@@ -7794,15 +9028,28 @@ class App(object):
         with self.lock:
             if self.dataset:
                 self.dataset.close()
-            self.state, self.state_msg = "off", "not recording"
+            self.state, self.state_msg, self.stake, self.staked = "off", "not recording", None, None
         self.publish("dataset", self.snapshot())
 
     def on_line(self, line, own=False):
         with self.lock:
             if self.source is None or self.dataset is None:
                 return
+            self.active = time.time()
+            hint = ""
+            if not isinstance(self.source, ReplaySource):
+                if not own:
+                    self.line_target(line)
+                    if self._st_wait and self.take_known_point(line):
+                        return
+                hr = float(self.s.get("target_h") or 0.0)
+                if hr and self.target["edm"] == "none" and time.time() - self._edm_at < 15:
+                    hint = "measured without prism, but with reflector height %.3f - right?" % hr
             if not own:
-                line = self.with_pc_id(line)
+                try:
+                    line = self.with_pc_id(line)
+                except ValueError as e:              # the measurement itself must never be lost
+                    self.note("error", "The point kept the ID of the instrument: %s" % e)
                 line = self.with_rstation(line)
                 if line is None:
                     return
@@ -7818,6 +9065,9 @@ class App(object):
                 i = len(self.dataset.rows) - 1
                 row = self.dataset.rows[i]["row"]
                 inf = self.dataset.plan["info"][i]
+                if hint:
+                    inf["notes"].append(hint)
+                inf["notes"] += odd_points(self.dataset.rows, self.dataset.plan["info"], self.s, only=i).get(i, [])
                 info = {"row": i, "pid": row[0], "x": row[1], "y": row[2], "z": row[3], "code": row[4],
                         "time": t, "kind": inf["kind"], "next": inf["next"], "notes": inf["notes"],
                         "id": inf["id"], "geom": inf.get("geom", "")}
@@ -7915,47 +9165,62 @@ class App(object):
         self.publish("alert", {"kind": "zero", "msg": msg})
 
     # -- corrections -----------------------------------------------------------------------------
-    def edit(self, action, row=None, new_id=None, code=None):
-        with self.lock:
-            d = self.dataset
-            if not d:
-                raise ValueError("no survey file open")
-            if action == "undo":
-                d.undo()
-                msg = "last change undone"
-            else:
-                if row is None or not (0 <= int(row) < len(d.rows)):
-                    raise ValueError("measurement not found")
-                row = int(row)
-                old = d.rows[row]["row"][0]
-                if action == "id":
-                    old_code = d.rows[row]["row"][4]
-                    msgs = []
-                    if new_id is not None and new_id.strip() != old:
-                        d.set_id(row, new_id)
-                        msgs.append("%s corrected to %s" % (old, new_id.strip()))
-                    if code is not None and code.strip() and code.strip() != old_code:
-                        d.set_code(row, code)
-                        msgs.append("code of %s: %s -> %s" % (d.rows[row]["row"][0], old_code, code.strip()))
-                    if not msgs:
-                        raise ValueError("nothing changed")
-                    msg = "; ".join(msgs)
-                else:
-                    d.delete(row)
-                    msg = "%s discarded" % old
-            v = d.version
+    def _edited(self, msg):
+        """The survey file was changed: said in Messages, and the plan is drawn anew."""
+        d = self.dataset
         self.note("info", msg + " - %s rewritten" % os.path.basename(d.path))
-        self.publish("plan", {"v": v})
+        self.publish("plan", {"v": d.version})
         self.publish("dataset", self.snapshot())
         return msg
+
+    def _open_file(self):
+        if not self.dataset:
+            raise ValueError("no survey file open")
+        return self.dataset
+
+    def undo(self):
+        with self.lock:
+            self._open_file().undo()
+        return self._edited("last change undone")
+
+    def edit_point(self, row, new, was=None):
+        """New values for one measurement, one undo step: {id, code, x, y, z}. was: its values as the
+        window shows them - if they are others by now, nothing is changed."""
+        with self.lock:
+            d = self._open_file()
+            row = int(row)
+            if not (0 <= row < len(d.rows)) or was and list(was) != d.rows[row]["row"]:
+                raise ValueError("the survey file has changed meanwhile - click the point again")
+            pid, x, y, z, code = d.rows[row]["row"]
+            old, ch, msgs = {"id": pid, "code": code, "x": x, "y": y, "z": z}, {}, []
+            for k in ("id", "code"):
+                v = str(new.get(k, old[k])).strip() or "---"          # an emptied code: none
+                if v != old[k] and (k == "id" or v.strip("-") or old[k].strip("-")):
+                    ch[k] = v
+            xyz = [to_number(new.get(k, old[k])) for k in "xyz"]
+            if None in xyz:
+                raise ValueError("east, north and height as numbers")
+            if any(abs(a - _fnum(old[k])) > 0.0004 for a, k in zip(xyz, "xyz")):
+                ch.update(zip("xyz", xyz))
+            if not ch:
+                raise ValueError("nothing changed")
+            d.edit_point(row, ch)
+            if "id" in ch:
+                msgs.append("%s corrected to %s" % (pid, ch["id"]))
+                if self.sheet and pid in self.sheet.data["finds"]:        # what was added to a find moves along
+                    self._sheet_change("finds", lambda e: e.update({ch["id"]: dict(e.pop(pid), **e.get(ch["id"], {}))}))
+            if "code" in ch:
+                msgs.append("code of %s: %s -> %s" % (ch.get("id", pid), code, ch["code"]))
+            if "x" in ch:
+                a = [n for n, k in zip(("E", "N", "H"), "xyz") if abs(ch[k] - _fnum(old[k])) > 0.0004]
+                msgs.append("%s of %s changed by hand%s" % (", ".join(a), ch.get("id", pid), ": %s -> %.3f" % (z, ch["z"]) if a == ["H"] else ""))
+        return self._edited("; ".join(msgs))
 
     def edit_geom(self, rows, new_name=None, code=None):
         """A whole line, polygon or posthole: new name (feature + container +
         shape type, e.g. 1429F03) and/or code for all its points, as one step."""
         with self.lock:
-            d = self.dataset
-            if not d:
-                raise ValueError("no survey file open")
+            d = self._open_file()
             rows = [int(r) for r in rows or []]
             if not rows or any(not (0 <= r < len(d.rows)) for r in rows):
                 raise ValueError("measurements not found")
@@ -7966,7 +9231,7 @@ class App(object):
                 if not m:
                     raise ValueError("a name is feature + letter + shape type, e.g. 1429F03")
                 for r in rows:
-                    mo = re.match(r"^(\d{4,6})([A-Za-z])(\d{2})(\d{3,6})$", d.rows[r]["row"][0])
+                    mo = RX_AS4.match(d.rows[r]["row"][0])
                     if not mo:
                         raise ValueError("%s is not an ArchSurv ID" % d.rows[r]["row"][0])
                     nid = new_name + mo.group(4)
@@ -7974,48 +9239,33 @@ class App(object):
                         changes.append((r, "id", nid))
                 if changes:
                     msgs.append("%d points renamed to %s…" % (len(changes), new_name))
-            if code is not None and code.strip():
-                n0 = len(changes)
+            if code is not None:
+                code, n0 = code.strip() or "---", len(changes)        # emptied: none
                 for r in rows:
-                    if d.rows[r]["row"][4] != code.strip():
-                        changes.append((r, "code", code.strip()))
+                    c = d.rows[r]["row"][4]
+                    if c != code and (code.strip("-") or c.strip("-")):
+                        changes.append((r, "code", code))
                 if len(changes) > n0:
-                    msgs.append("code %s for %d points" % (code.strip(), len(changes) - n0))
+                    msgs.append("code %s for %d points" % (code, len(changes) - n0))
             if not changes:
                 raise ValueError("nothing changed")
             d.edit_many(changes)
-            v = d.version
-        msg = "; ".join(msgs)
-        self.note("info", msg + " - %s rewritten" % os.path.basename(d.path))
-        self.publish("plan", {"v": v})
-        self.publish("dataset", self.snapshot())
-        return msg
+        return self._edited("; ".join(msgs))
 
-    def add_vertex(self, run, pos, x, y):
+    def add_vertex(self, run, pos, x, y, z=None):
+        """-> (message, the row of the new point)"""
         with self.lock:
-            d = self.dataset
-            if not d:
-                raise ValueError("no survey file open")
-            new_id, z = d.add_vertex([int(r) for r in run], int(pos), float(x), float(y))
-            v = d.version
-        msg = "%s added by hand (Z %.3f) - %s rewritten" % (new_id, z, os.path.basename(d.path))
-        self.note("info", msg)
-        self.publish("plan", {"v": v})
-        self.publish("dataset", self.snapshot())
-        return msg
+            new_id, z, row, up = self._open_file().add_vertex([int(r) for r in run], int(pos), float(x), float(y), None if z is None else float(z))
+        return self._edited("%s added by hand, H %.3f%s" % (new_id, z, "; %d number%s after it moved up by one" % (up, "" if up == 1 else "s") if up else "")), row
 
     def delete_rows(self, rows, what=""):
         with self.lock:
-            d = self.dataset
-            if not d:
-                raise ValueError("no survey file open")
-            n = d.delete_many(rows or [])
-            v = d.version
-        msg = "%d measurement%s discarded%s - %s rewritten" % (n, "" if n == 1 else "s", (" (%s)" % what) if what else "", os.path.basename(d.path))
-        self.note("info", msg)
-        self.publish("plan", {"v": v})
-        self.publish("dataset", self.snapshot())
-        return msg
+            d = self._open_file()
+            if not rows or any(not (0 <= int(r) < len(d.rows)) for r in rows):
+                raise ValueError("measurement not found")
+            what = d.rows[int(rows[0])]["row"][0] if len(rows) == 1 else what
+            n = d.delete_many(rows)
+        return self._edited("%s discarded" % what if n == 1 else "%d measurements discarded%s" % (n, " (%s)" % what if what else ""))
 
     def codes_from(self, path):
         """Codes from another file of the same measurements (the job exported from the
@@ -8028,9 +9278,7 @@ class App(object):
             if c and c.strip("-"):
                 codes.setdefault(r["row"][0], c)
         with self.lock:
-            d = self.dataset
-            if not d:
-                raise ValueError("no survey file open")
+            d = self._open_file()
             if os.path.abspath(path) in (d.path, d.csv_path):
                 raise ValueError("this is the survey file itself")
             changes = [(i, "code", codes[r["row"][0]]) for i, r in enumerate(d.rows)
@@ -8040,12 +9288,7 @@ class App(object):
             if not changes:
                 return "no measurement here is without a code and has one in %s (%d codes there)" % (os.path.basename(path), len(codes))
             d.edit_many(changes)
-            v = d.version
-        msg = "%d codes taken from %s - %s rewritten" % (len(changes), os.path.basename(path), os.path.basename(d.path))
-        self.note("info", msg)
-        self.publish("plan", {"v": v})
-        self.publish("dataset", self.snapshot())
-        return msg
+        return self._edited("%d codes taken from %s" % (len(changes), os.path.basename(path)))
 
     def with_pc_id(self, line):
         """'Point IDs from AS4Field': a measurement from the instrument gets the next ID set here."""
@@ -8091,13 +9334,10 @@ class App(object):
             self.publish("alert", {"kind": "station", "msg": msg})
             return None
         hr = float(self.s.get("target_h") or 0.0)
-        if "87" in w and abs(w["87"].length() - hr) > 0.0005:
-            self.note("warn", "the instrument has reflector height %.3f, AS4Field %.3f - AS4Field's is used (Station tab)" % (w["87"].length(), hr))
         hz, v, sd = w["21"].angle_rad(), w["22"].angle_rad(), w["31"].length()
         e, n, h = polar_point(st, hz, v, sd, hr)
         if all(k in w for k in ("81", "82", "83")) and (w["81"].length() or w["82"].length()):
-            hr_i = w["87"].length() if "87" in w else hr
-            d = max(abs(w["81"].length() - e), abs(w["82"].length() - n), abs(w["83"].length() - (h + hr - hr_i)))
+            d = max(abs(w["81"].length() - e), abs(w["82"].length() - n), abs(w["83"].length() - h))
             if d > 0.01:
                 self.note("warn", "%s: the instrument's own station puts this point %.3f m elsewhere - AS4Field's station %s is used" % (w["11"].data.lstrip("0"), d, st.get("name", "")))
         toks = line.rstrip().split(" ")
@@ -8109,18 +9349,143 @@ class App(object):
         rest = [x for x in toks if x.lstrip("*")[:2] in ("71", "72", "73", "74", "75", "76", "77", "78", "79")]
         return new.rstrip() + (" " + " ".join(rest) if rest else "") + " "
 
-    def push_height(self):
-        """A new reflector height while the instrument has AS4Field's station: it gets it too."""
-        st = self.s.get("rstation") or {}
-        if not st.get("on_instrument") or not isinstance(self.source, SerialSource):
+    # -- reflector height: the instrument's counts, as its own records have it too. One typed
+    # in AS4Field is sent to the instrument (GeoCOM); after that both have the same.
+    def tell_target(self, old=None, **new):
+        """Reflector height, where it comes from, and what is measured on: for the window."""
+        if "edm" in new:
+            self._edm_at = time.time()
+        self.target.update(new, t=time.strftime("%H:%M:%S"))
+        self.publish("target", dict(self.target_state(), h=self.s["target_h"], old=old))
+
+    def target_state(self):      # asks, sets: the instrument tells the height, takes it
+        return dict(self.target, asks=self._rproto in ("gsi", "geocom"), sets=self._rproto == "geocom")
+
+    def take_height(self, h):
+        """The reflector height the instrument has: AS4Field follows it."""
+        self._hr_own, old = False, float(self.s.get("target_h") or 0.0)
+        if abs(h - old) > 0.0005:
+            self.s["target_h"] = round(h, 4)
+            self.save(later=True)
+            self.note("info", "reflector height %.3f taken from the instrument (before: %.3f)" % (h, old))
+        else:
+            old = None
+        self.tell_target(old, src="instrument")
+
+    def line_target(self, line):
+        """What a line of the instrument says about the target: the reflector height (GSI word 87) and
+        the prism constant (word 51; +34 mm is no prism, or tape)."""
+        w = parse_line(line)
+        if self.dataset.fmt != "gsi" or "11" not in w or not ({"81", "31"} & set(w)):
             return
-        def run():
+        c = re.search(r"(?:^|\s)\*?51\S*[+-](\d{3})(?:\s|$)", line)
+        if c and not (c.group(1) == "034" and self.target["edm"] == "tape"):
+            self.tell_target(edm="none" if c.group(1) == "034" else "prism")
+        if "87" in w:
+            self.take_height(w["87"].length())
+        elif not self._no87 and not self.target["src"]:
+            self._no87 = True
+            self.note("warn", "the instrument sends no reflector height (word 87): %.3f of AS4Field is used, as last time" % float(self.s.get("target_h") or 0.0))
+
+    def push_height(self):
+        """A reflector height typed here is set on the instrument, if it takes commands (GeoCOM)."""
+        if not self._hr_own or self._rproto != "geocom" or not isinstance(self.source, SerialSource):
+            return
+        h = float(self.s.get("target_h") or 0.0)
+        try:
+            self._geocom(2012, "%.4f" % h, 5)                            # TMC_SetHeight
+            self._hr_own = False
+            self.note("info", "reflector height %.3f set on the instrument" % h)
+            self.tell_target(src="instrument")
+        except ValueError as e:
+            self.note("error", "reflector height not set on the instrument: %s" % e)
+
+    def sync_target(self, quiet=False):
+        """Before a measurement released here, and every few seconds: both have the same reflector height,
+        and AS4Field knows what is measured on. What the instrument cannot tell is not asked again."""
+        geo, sec = self.remote_proto() == "geocom", 3 if quiet else 5
+        if self._hr_own:
+            self.push_height()
+        elif self._ask_hr:
             try:
-                self._geocom(2012, "%.4f" % float(self.s.get("target_h") or 0.0), 5)
-                self.note("info", "reflector height %.3f set on the instrument" % float(self.s.get("target_h") or 0.0))
-            except ValueError as e:
-                self.note("error", "reflector height not set on the instrument: %s" % e)
-        threading.Thread(target=run, daemon=True).start()
+                if geo:
+                    h = self._geocom(2011, "", sec, quiet=quiet)                       # TMC_GetHeight
+                else:
+                    h = [w.length() for k, w in parse_line(self._ask("GET/I/WI87", sec, quiet)).items() if k == "87"]
+                self._ask_hr = bool(h)
+                if h:
+                    self.take_height(h[0])
+            except NotKnown:
+                self._ask_hr = False
+        if geo and self._ask_edm and (quiet or time.time() - self._edm_at > 6):        # heard of a moment ago: Measure does not wait for it
+            try:
+                m = self._geocom(2021, "", sec, quiet=quiet)                           # TMC_GetEdmMode
+                self._ask_edm = bool(m)
+                if m:
+                    self.tell_target(edm=EDM_TARGET.get(int(m[0]), "prism"))
+            except NotKnown:
+                self._ask_edm = False
+
+    def watch(self, src):
+        """While recording, every few seconds: what reflector height counts, and is it measured on a prism?
+        Only with an instrument that has taken commands before, and not while nobody works here."""
+        miss, wait = 0, 0.5
+        while not src.halt.wait(wait):
+            wait = 5.0 if miss < 3 or time.time() - self.active < 10 else 30.0
+            if not self.s["ask_target"] or not self.s["rproto"] or self._rproto == "none" or src.busy() or time.time() - self.active > 600:
+                continue
+            new, self._rproto = self._rproto is None, self._rproto or self.s["rproto"]
+            try:
+                self.sync_target(quiet=True)
+                miss = 0
+            except ValueError:
+                miss += 1
+                if new:                              # not heard of in this recording yet: Measure looks for the language again
+                    self._rproto = None
+
+    def renumber(self):
+        with self.lock:
+            d = self.dataset
+            if not d:
+                return
+            d.others = self.other_numbers(d)
+            d.replan()
+        self.publish("plan", {"v": d.version})
+
+    def fix_heights(self, first, scope, count, was, should, dry):
+        """Measured with a wrong reflector height, from measurement 'first' on: scope one, end, station (up
+        to the next station) or n (count measurements). Points whose file has another reflector height
+        than 'was' are left alone. dry: only count. -> {"n": changed, "left": left alone, "last": ID}"""
+        if was is None:                              # the dialog opens: which height does this point have?
+            with self.lock:
+                return {"h": self.dataset.reflector(int(first))}
+        was, should = to_number(was), to_number(should)
+        if was is None or should is None or abs(was - should) < 0.0005:
+            raise ValueError("give the reflector height that was used and the right one")
+        with self.lock:
+            d = self.dataset
+            if not d or not (0 <= int(first) < len(d.rows)):
+                raise ValueError("measurement not found")
+            idx, left, i = [], 0, int(first)
+            while i < len(d.rows):
+                if d.rows[i].get("source") == "station":
+                    if scope == "station" and idx:
+                        break
+                else:
+                    h = d.reflector(i)
+                    if h is None or abs(h - was) < 0.0006:
+                        idx.append(i)
+                    else:
+                        left += 1
+                    if scope == "one" or (scope == "n" and len(idx) + left >= int(count or 1)):
+                        break
+                i += 1
+            res = {"n": len(idx), "left": left, "last": d.rows[idx[-1]]["row"][0] if idx else ""}
+            if dry or not idx:
+                return res
+            d.shift_heights(idx, was - should, should)
+        self._edited("%d points: reflector height %.3f instead of %.3f, heights %+.3f m" % (len(idx), should, was, was - should))
+        return res
 
     def take_next_id(self):
         np_ = dict(self.s.get("next_pt") or {})
@@ -8132,11 +9497,13 @@ class App(object):
         return pid
 
     # -- measuring from AS4Field and its free station (GSI Online) --------------------------------------
-    def _ask(self, cmd, timeout=20.0):
+    def _ask(self, cmd, timeout=20.0, quiet=False):
         src = self.source
         if not isinstance(src, SerialSource):
-            raise ValueError("measuring from AS4Field needs a Bluetooth or cable connection - start recording first")
-        return src.ask(cmd, timeout)
+            if src is None:
+                raise ValueError("start recording first")
+            raise NoRemote("measuring from AS4Field needs a Bluetooth or cable connection")
+        return src.ask(cmd, timeout, quiet)
 
     def _talk(self, text):
         e = {"t": time.strftime("%H:%M:%S"), "line": text}
@@ -8145,41 +9512,55 @@ class App(object):
         self.publish("raw", e)
 
     def remote_proto(self, force=False):
-        """Which command language the instrument answers: GSI Online, else GeoCOM.
-        Asked once per recording, with commands that do not measure."""
-        if getattr(self, "_rproto", None) and not force:
+        """Which command language the instrument answers: GSI Online or GeoCOM. Asked once per
+        recording, with commands that do not measure; the one that worked last time first."""
+        if self._rproto and not force:
+            if self._rproto == "none":
+                raise NoRemote("the instrument does not answer commands")
             return self._rproto
-        tried, self._rproto = [], None
-        try:
-            self._ask("GET/I/WI11", 4)
-            self._rproto = "gsi"
-        except ValueError as e:
-            if "answers" in str(e):           # an @W / @E answer: it speaks GSI Online
-                self._rproto = "gsi"
-            else:
-                tried.append("GSI Online")
-                try:
-                    if self._ask("%R1Q,0:", 4).startswith("%R1P"):
-                        self._rproto = "geocom"
-                except ValueError:
-                    tried.append("GeoCOM")
-        if not getattr(self, "_rproto", None):
-            raise ValueError("the instrument does not answer commands (tried %s). Measurements it sends by itself still arrive. "
-                             "Check on the instrument: the same baud rate, parity and line end as here; GeoCOM mode on, if the "
-                             "communication settings have it; the measuring screen open. The Raw data tab shows what was sent." % " and ".join(tried))
-        self.note("info", "the instrument answers %s commands" % ("GSI Online" if self._rproto == "gsi" else "GeoCOM"))
-        return self._rproto
+        self._rproto = None
+        for p in ("geocom", "gsi") if self.s.get("rproto") == "geocom" else ("gsi", "geocom"):
+            try:
+                self._ask("GET/I/WI11" if p == "gsi" else "%R1Q,0:", 3)
+                self._rproto = p
+            except ValueError as e:
+                if "the instrument answers" in str(e):      # an @W / @E answer: it speaks GSI Online
+                    self._rproto = p
+            if self._rproto:
+                self.s["rproto"] = p
+                self.save(later=True)
+                self.note("info", "the instrument answers %s commands" % ("GSI Online" if p == "gsi" else "GeoCOM"))
+                return p
+        self._rproto = "none"
+        raise NoRemote("the instrument does not answer commands (tried GSI Online and GeoCOM). Measurements released on it "
+                       "still arrive. Check on the instrument: the same baud rate, parity and line end as here; GeoCOM mode on, "
+                       "if the communication settings have it; the measuring screen open. The Raw data tab shows what was sent.")
 
-    def _geocom(self, rpc, args="", timeout=20.0):
-        ans = self._ask("%%R1Q,%d:%s" % (rpc, args), timeout)
+    def _geocom(self, rpc, args="", timeout=20.0, angles=False, quiet=False):
+        """A GeoCOM call -> its values. angles: an answer with angles only is enough."""
+        self._trid = self._trid % 7 + 1
+        ans = self._ask("%%R1Q,%d,%d:%s" % (rpc, self._trid, args), timeout, quiet)
         vals = ans.split(":", 1)[1].split(",") if ":" in ans else []
-        rc = int(vals[0]) if vals and vals[0].strip().lstrip("-").isdigit() else -1
-        if rc not in (0, 1284, 1285):        # 1284/1285: values come, accuracy not guaranteed
-            raise ValueError("the instrument answers %s to GeoCOM %d%s" % (ans, rpc, GEOCOM_RC.get(rc, "")))
+        com = re.match(r"%R1P,(\d+)", ans)
+        rc = int(com.group(1)) if com and int(com.group(1)) else int(vals[0]) if vals and vals[0].strip().lstrip("-").isdigit() else -1
+        if rc in GEOCOM_WARN and not self._rc_noted:
+            self._rc_noted = True
+            self.note("warn", "the instrument measures without all corrections (code %d) - is the compensator on and the instrument level?" % rc)
+        if rc and rc not in GEOCOM_WARN and not (angles and rc in GEOCOM_ANGLES):
+            kind = NoAnswer if rc in GEOCOM_BUSY else NotKnown if rc in GEOCOM_UNKNOWN or rc == 2 and not args else ValueError
+            raise kind("the instrument answers %s to GeoCOM %d%s" % (ans, rpc, GEOCOM_RC.get(rc, "")))
         return [float(x) for x in vals[1:] if re.match(r"^\s*[-+]?[\d.]+(e[-+]?\d+)?\s*$", x, re.I)]
+
+    def _angles(self):
+        """Hz and V now, without a distance (TMC_GetAngle1)."""
+        v = self._geocom(2003, "1", 5, angles=True)
+        if len(v) < 2:
+            raise ValueError("the instrument gives no angles")
+        return v[0], v[1]
 
     def ask_polar(self):
         """Releases a measurement: Hz, V and slope distance (radians, metres)."""
+        self.sync_target()
         if self.remote_proto() == "geocom":
             self._geocom(2008, "1,1")                       # TMC_DoMeasure: distance, automatic inclination
             v = self._geocom(2108, "15000,1", 20)           # TMC_GetSimpleMea: Hz, V, slope distance
@@ -8188,14 +9569,13 @@ class App(object):
             return v[0], v[1], v[2]
         try:
             return gsi_polar(self._ask("GET/M/WI21/WI22/WI31"))
-        except ValueError as e:
-            if "@W127" not in str(e):        # only if the combined command is unknown to the instrument
-                raise
+        except NotKnown:                     # the combined command: one after the other
             ans = self._ask("GET/M/WI31") + " " + self._ask("GET/I/WI21", 5) + " " + self._ask("GET/I/WI22", 5)
             return gsi_polar(ans)
 
     def ask_coords(self):
         """Releases a measurement: the coordinates the instrument computes from its own station."""
+        self.sync_target()
         if self.remote_proto() == "geocom":
             self._geocom(2008, "1,1")
             v = self._geocom(2082, "15000,1", 20)           # TMC_GetCoordinate: E, N, H
@@ -8204,9 +9584,7 @@ class App(object):
             return v[0], v[1], v[2]
         try:
             w = parse_line(self._ask("GET/M/WI81/WI82/WI83"))
-        except ValueError as e:
-            if "@W127" not in str(e):
-                raise
+        except NotKnown:
             w = parse_line(self._ask("GET/M/WI81") + " " + self._ask("GET/I/WI82", 5) + " " + self._ask("GET/I/WI83", 5))
         if not all(k in w for k in ("81", "82", "83")):
             raise ValueError("the instrument's answer has no coordinates")
@@ -8219,8 +9597,9 @@ class App(object):
             w = parse_line(self._ask("GET/I/WI21", 5) + " " + self._ask("GET/I/WI22", 5))
             txt = "Hz %.4f gon, V %.4f gon" % (w["21"].angle_rad() * 200 / math.pi, w["22"].angle_rad() * 200 / math.pi) if "21" in w and "22" in w else ""
         else:
-            v = self._geocom(2003, "1", 5)                  # TMC_GetAngle1: Hz, V, ...
-            txt = "Hz %.4f gon, V %.4f gon" % (v[0] * 200 / math.pi, v[1] * 200 / math.pi) if len(v) >= 2 else ""
+            txt = "Hz %.4f gon, V %.4f gon" % tuple(a * 200 / math.pi for a in self._angles())
+        self._ask_hr = self._ask_edm = True
+        self.sync_target()
         return "The instrument answers %s commands. %s" % ("GSI Online" if p == "gsi" else "GeoCOM", txt)
 
     def measure_remote(self):
@@ -8230,100 +9609,215 @@ class App(object):
         with self.lock:
             if self.dataset is None or self.source is None:
                 raise ValueError("start recording first")
+            if self.stake:
+                raise ValueError("staking out - end it first")
             pid = next_point_id(self.s.get("next_pt") or {})
         st = self.s.get("rstation") or {}
-        hr = float(self.s.get("target_h") or 0.0)
         if st.get("E") is not None and st.get("use", True):
             hz, v, sd = self.ask_polar()
+            hr = float(self.s.get("target_h") or 0.0)
             e, n, h = polar_point(st, hz, v, sd, hr)
             line = measurement_line(pid, e, n, h, hz + st["ori"], v, sd, hr)
         else:
             e, n, h = self.ask_coords()
             if e == 0 and n == 0:
                 raise ValueError("the instrument gives coordinates 0 / 0 - set up a station (on the instrument or in AS4Field, Station tab)")
-            line = measurement_line(pid, e, n, h)
+            line = measurement_line(pid, e, n, h, hr=float(self.s.get("target_h") or 0.0) if self._ask_hr else None)
         with self.lock:
             self.take_next_id()
         self.on_line(line, own=True)
         return "%s measured" % pid
 
     def station_measure(self):
-        hz, v, sd = self.ask_polar()
-        return {"hz": hz, "v": v, "sd": sd}
+        """A known point: released from here or, if the instrument takes no commands, by the next
+        measurement released on it (-> wait; the values follow as event 'stmeas')."""
+        if self.stake:
+            raise ValueError("staking out - end it first")
+        try:
+            hz, v, sd = self.ask_polar()
+        except NoRemote:
+            self._st_wait = "point"
+            return {"wait": True}
+        return {"hz": hz, "v": v, "sd": sd, "hr": float(self.s.get("target_h") or 0.0)}
+
+    def take_known_point(self, line):
+        """While a known point waits: a measurement from the instrument is taken for it. It is not
+        written into the survey file - its coordinates still belong to the instrument's old station.
+        The same for a check."""
+        w = parse_line(line)
+        if not ({"21", "22", "31", "81"} & set(w)):
+            return False
+        self.raw.appendleft({"t": time.strftime("%H:%M:%S"), "line": line})
+        self.publish("raw", self.raw[0])
+        try:
+            if self._st_wait == "check":
+                st = self.s.get("rstation") or {}
+                if st.get("E") is None or st.get("use") is False:
+                    enh = w["81"].length(), w["82"].length(), w["83"].length()
+                else:
+                    enh = polar_point(st, *gsi_polar(line), hr=float(self.s.get("target_h") or 0.0))
+                self._st_wait = False
+                self.publish("stmeas", {"check": self.check_point(enh)})
+                return True
+            hz, v, sd = gsi_polar(line)
+            if self._st_wait == "stake":
+                self.staked = polar_point(self.s["rstation"], hz, v, sd, float(self.s.get("target_h") or 0.0))
+                self.publish("stmeas", {"stake": self.stake_info()})
+                return True
+        except (ValueError, KeyError):
+            self.publish("stmeas", {"error": "This measurement has no angles and slope distance. Choose an output mask with Hz, V "
+                                             "and slope distance on the instrument and measure the point again."})
+            return True
+        self._st_wait = False
+        self.publish("stmeas", {"hz": hz, "v": v, "sd": sd, "hr": float(self.s.get("target_h") or 0.0)})
+        return True
+
+    def station_check(self):
+        """Measures a fixed point again and compares it: does the station still fit?"""
+        if self.stake:
+            raise ValueError("staking out - end it first")
+        st = self.s.get("rstation") or {}
+        if not self.s["fixed"] and not st.get("points"):
+            raise ValueError("no fixed points to compare with - add them to the list of fixed points first")
+        try:
+            if st.get("E") is not None and st.get("use") is not False:
+                p = self.ask_polar()
+                enh = polar_point(st, *p, hr=float(self.s.get("target_h") or 0.0))
+            else:
+                enh = self.ask_coords()
+        except NoRemote:
+            self._st_wait = "check"
+            return {"wait": True}
+        return self.check_point(enh)
+
+    def check_point(self, enh):
+        """The measured point against the nearest fixed point, or known point of the station."""
+        st = self.s.get("rstation") or {}
+        names = {f["name"] for f in self.s["fixed"]}
+        known = self.s["fixed"] + [p for p in st.get("points") or [] if p["name"] not in names]
+        p = min(known, key=lambda q: math.hypot(q["E"] - enh[0], q["N"] - enh[1]))
+        dl, dh, tol = math.hypot(p["E"] - enh[0], p["N"] - enh[1]), None if p.get("H") is None else p["H"] - enh[2], self.s["check_tol"] / 1000.0
+        c = {"name": p["name"], "time": time.strftime("%H:%M"), "dE": p["E"] - enh[0], "dN": p["N"] - enh[1], "dH": dh, "dL": dl, "far": dl > 0.5,
+             "ok": dl <= tol and abs(dh or 0.0) <= tol, "tol": self.s["check_tol"], "station": st.get("name") or "", "since": 0}
+        with self.lock:
+            n = len(self.dataset.rows) if self.dataset else 0
+            if c["ok"]:
+                self._chk_n = n
+            c["since"] = max(n - self._chk_n, 0)
+            if not c["far"]:
+                self.check = c
+        self.log_station([{"kind": "check", "station": c["station"], "point": "" if c["far"] else c["name"], "E": enh[0], "N": enh[1], "H": enh[2],
+                           "dE_mm": c["dE"] * 1000, "dN_mm": c["dN"] * 1000, "dH_mm": None if dh is None else dh * 1000, "dL_mm": dl * 1000,
+                           "reflector_height": float(self.s.get("target_h") or 0.0),
+                           "remark": "no fixed point within 0.5 m (nearest: %s)" % c["name"] if c["far"] else ("ok" if c["ok"] else "more than %d mm" % c["tol"])}])
+        return c
+
+    def log_station(self, lines):
+        d = self.dataset
+        if not d:
+            return
+        t = time.strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            write_station_log(os.path.splitext(d.path)[0] + "_stations.csv", [dict(x, time=t) for x in lines])
+        except OSError as e:
+            self.note("warn", "the station log could not be written: %s" % e)
 
     def station_compute(self, points, hi):
         return free_station(points, float(hi or 0.0))     # no instrument height: the axis is the station
 
     def push_station(self, st):
-        """Gives the instrument the station computed here (GeoCOM): position, instrument
-        height, orientation and reflector height. Its own coordinates, and what it records
-        itself, then agree with AS4Field. The orientation is set for the direction the
-        telescope points at that moment, so the instrument must not be turned meanwhile.
-        Returns the orientation correction that is left (0: the circle now reads azimuths)."""
+        """Gives the instrument the station computed here (GeoCOM), so that its own coordinates, and
+        what it records itself, agree with AS4Field. -> (orientation that fits the circle now, problem
+        or ""). The angles are read before and after: whatever the instrument took or refused, the
+        orientation used here fits its circle. Only when it was turned meanwhile: CircleLost."""
         if self.remote_proto() != "geocom":
-            raise ValueError("this instrument does not answer GeoCOM, so AS4Field cannot set its station. "
-                             "Set it on the instrument, or keep measuring from AS4Field.")
+            raise ValueError("this instrument does not answer GeoCOM")
+        mgon = math.pi / 200e3
         hr = float(self.s.get("target_h") or 0.0)
-        self._geocom(2008, "3,1", 5)                                     # TMC_DoMeasure: clear the distance
+        self._geocom(2008, "3,1", 5, angles=True)                        # TMC_DoMeasure: clear the distance
         self._geocom(2010, "%.4f,%.4f,%.4f,%.4f" % (st["E"], st["N"], st["H"], st["hi"]), 5)   # TMC_SetStation
-        a1 = self._geocom(2003, "1", 5)                                  # Hz, V now
-        az = (a1[0] + st["ori"]) % (2 * math.pi)
-        self._geocom(2113, "%.9f" % az, 5)                               # TMC_SetOrientation
-        a2 = self._geocom(2003, "1", 5)
-        self._geocom(2012, "%.4f" % hr, 5)                               # TMC_SetHeight: reflector height
-        back = self._geocom(2009, "", 5)                                 # TMC_GetStation
-        dhz = (a2[0] - az + math.pi) % (2 * math.pi) - math.pi
-        dv = abs(a2[1] - a1[1])
-        lim = 0.5e-3 * math.pi / 200                                     # 0.5 mgon
-        if abs(dhz) > lim or dv > lim:
-            raise ValueError("the instrument was turned while its orientation was set (Hz %.1f mgon, V %.1f mgon off). "
-                             "Its circle has changed: measure the known points again and set the station again, "
-                             "without touching the instrument." % (dhz * 200e3 / math.pi, dv * 200e3 / math.pi))
-        if len(back) < 4 or max(abs(back[0] - st["E"]), abs(back[1] - st["N"]), abs(back[2] - st["H"])) > 0.0005:
-            raise ValueError("the instrument did not take the station coordinates (it reads %s)" % ", ".join("%.4f" % x for x in back[:4]))
-        return 0.0
+        a1 = self._angles()
+        for _ in range(8):                                               # wait until nobody touches it
+            a0, a1 = a1, self._angles()
+            if abs(angle_diff(a0[0], a1[0])) < 1.5 * mgon and abs(a0[1] - a1[1]) < 1.5 * mgon:
+                break
+        else:
+            raise ValueError("the instrument does not stand still")
+        az, err = (a1[0] + st["ori"]) % (2 * math.pi), ""
+        try:
+            self._geocom(2113, "%.9f" % az, 5)                           # TMC_SetOrientation
+        except ValueError as e:
+            err = str(e)
+        try:
+            a2 = self._angles()
+        except ValueError as e:
+            raise CircleLost("no angles after the orientation was sent (%s)" % e)
+        if abs(a2[1] - a1[1]) < 5 * mgon and abs(angle_diff(a2[0], az)) < 3 * mgon:
+            ori = 0.0                                                    # the circle reads azimuths now
+        elif abs(a2[1] - a1[1]) < 5 * mgon and abs(angle_diff(a2[0], a1[0])) < 3 * mgon:
+            return st["ori"], err or "it did not take the orientation"
+        else:
+            raise CircleLost("the instrument was turned while its orientation was set")
+        try:
+            self._geocom(2012, "%.4f" % hr, 5)                           # TMC_SetHeight: reflector height
+            self._hr_own = False
+            back = self._geocom(2009, "", 5)                             # TMC_GetStation
+            if len(back) < 3 or max(abs(back[0] - st["E"]), abs(back[1] - st["N"]), abs(back[2] - st["H"])) > 0.0005:
+                err = "it did not take the station coordinates"
+        except ValueError as e:
+            err = str(e)
+        return ori, err
 
-    def station_set(self, name, st, push=False):
+    def station_set(self, name, st, push=False, points=()):
+        """points: the known points it was computed from, with their residuals (for the log and the check)."""
         name = (name or "").strip()
         if not re.match(r"^[A-Za-z0-9_.\-]{1,16}$", name):
             raise ValueError("a station name: up to 16 letters or digits")
+        acc = {k: st.get(k) for k in ("sPos", "sHmean", "sOri")}
         st = {k: (float(st[k]) if st.get(k) is not None else None) for k in ("E", "N", "H", "hi", "ori")}
         st["hi"] = st["hi"] or 0.0
         if st["E"] is None or st["N"] is None or st["ori"] is None:
             raise ValueError("compute the station first")
         if st["H"] is None:
             raise ValueError("the station has no height - give a height for a known point, or type the station height")
-        pushed = push_err = None
+        ori0, err = st["ori"], ""
         if push:
             try:
-                st["ori"] = self.push_station(st)    # the circle now reads azimuths
-                pushed = time.strftime("%H:%M")
+                st["ori"], err = self.push_station(st)
+            except CircleLost as e:
+                with self.lock:                      # no orientation fits the circle any more
+                    self.s["rstation"] = {}
+                self.save()
+                self.publish("dataset", self.snapshot())
+                raise ValueError("Station not set: %s. Measure the known points again, or switch 'Set it on the instrument too' off." % e)
             except ValueError as e:
-                if "turned while" in str(e):
-                    with self.lock:                  # the old orientation no longer fits the circle
-                        self.s["rstation"] = {}
-                    self.save()
-                    self.publish("dataset", self.snapshot())
-                    raise
-                if "set its station" not in str(e) and "did not take" not in str(e):
-                    raise
-                push_err = str(e)                    # set in AS4Field only; the instrument keeps its own
-                self.note("warn", "station not set on the instrument: %s" % e)
+                err = str(e)                         # nothing changed on the circle: set in AS4Field only
+            if err:
+                self.note("warn", "station not set on the instrument: %s" % err)
         with self.lock:
-            st.update(name=name, use=True, time=time.strftime("%Y-%m-%d %H:%M"), on_instrument=pushed)
+            st.update(name=name, use=True, time=time.strftime("%Y-%m-%d %H:%M"),
+                      on_instrument=time.strftime("%H:%M") if push and not err else None, points=clean_fixed(points))
             self.s["rstation"] = st
+            self._st_ok, self.check = True, None
             d = self.dataset
+            self._chk_n = len(d.rows) if d else 0
             if d is not None and d.fmt == "gsi":
                 d.append_raw(station_line(name, st))
                 v = d.version
             else:
                 v = None
         self.save()
+        mm = lambda v, f=1000.0: None if v is None else v * f
+        self.log_station([{"kind": "station", "station": name, "E": st["E"], "N": st["N"], "H": st["H"], "instrument_height": st["hi"],
+                           "s_position_mm": mm(acc["sPos"]), "s_height_mm": mm(acc["sHmean"]), "s_hz_mgon": mm(acc["sOri"], 200e3 / math.pi),
+                           "remark": "set on the instrument too" if st["on_instrument"] else ""}]
+                         + [{"kind": "known point", "station": name, "point": p.get("name"), "E": p.get("E"), "N": p.get("N"), "H": p.get("H"), "dE_mm": mm(p.get("dE")),
+                             "dN_mm": mm(p.get("dN")), "dH_mm": mm(p.get("dH")), "dL_mm": mm(p.get("dL")), "reflector_height": p.get("hr")} for p in points])
         self.note("info", "station %s set: E %.4f N %.4f H %.4f, instrument height %.3f" % (name, st["E"], st["N"], st["H"], st["hi"]))
         if v is not None:
             self.publish("plan", {"v": v})
         self.publish("dataset", self.snapshot())
-        return dict(st, push_error=push_err) if push_err else st
+        return dict(st, push_error=err, circle=st["ori"] != ori0)
 
     def with_live_code(self, line):
         """A GSI measurement from the instrument without a code of its own gets the
@@ -8347,9 +9841,7 @@ class App(object):
     def move_points(self, moves):
         """Points dragged in edit mode: [{row, x, y, z}] (z None = keep its height)."""
         with self.lock:
-            d = self.dataset
-            if not d:
-                raise ValueError("no survey file open")
+            d = self._open_file()
             mv = []
             for m in moves or []:
                 i = int(m["row"])
@@ -8361,12 +9853,7 @@ class App(object):
                 raise ValueError("nothing to move")
             names = [d.rows[i]["row"][0] for i, _, _, _ in mv]
             d.move_many(mv)
-            v = d.version
-        msg = "%s moved by hand - %s rewritten" % (", ".join(names[:3]) + ("…" if len(names) > 3 else ""), os.path.basename(d.path))
-        self.note("info", msg)
-        self.publish("plan", {"v": v})
-        self.publish("dataset", self.snapshot())
-        return msg
+        return self._edited("%s moved by hand" % (", ".join(names[:3]) + ("…" if len(names) > 3 else "")))
 
     # -- background layers ------------------------------------------------------------------------
     def layer_list(self):
@@ -8529,6 +10016,7 @@ class App(object):
             if not os.path.exists(path):
                 raise ValueError("master file not found: %s" % path)
             self.s["master"] = path
+        self.renumber()
         self.save()
         self.publish("dataset", self.snapshot())
 
@@ -8596,6 +10084,19 @@ class App(object):
         return st
 
     # -- colours of lines and polygons: chosen per layer, else from the database ---------------------
+    def save_fixed(self):
+        """The fixed points as a table next to the survey file (or in its folder), to use elsewhere."""
+        if not self.s["fixed"]:
+            raise ValueError("no fixed points yet")
+        d = self.dataset
+        folder = d.folder if d else self.s["out_dir"]
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "fixed_points_%s.csv" % time.strftime("%Y-%m-%d"))
+        cell = lambda t: re.sub(r"[,\r\n]+", " ", t)
+        _write_atomic(path, "name,E,N,H,note\n" + "".join("%s,%.4f,%.4f,%s,%s\n" % (cell(p["name"]), p["E"], p["N"], "" if p["H"] is None else "%.4f" % p["H"], cell(p["note"]))
+                                                         for p in self.s["fixed"]), "utf-8")
+        return path
+
     def color_rules(self):
         d = self.dataset
         lc = dict((self.s.get("layer_colors") or {}).get(d.path, {})) if d else {}
@@ -8605,7 +10106,7 @@ class App(object):
     def item_colorizer(self):
         """-> f(item, layer) giving '#rrggbb' or None, as the page colours lines and polygons."""
         lc, dc = self.color_rules()
-        col, cmap, t, direct = dc.get("col"), dc.get("map") or {}, self.dbt, bool(dc.get("direct"))
+        col, cmap, t, direct = dc.get("col"), dc.get("map") or {}, self.table, bool(dc.get("direct"))
         rows = [r["row"] for r in self.dataset.rows] if self.dataset else []
 
         def f(it, layer):
@@ -8624,7 +10125,7 @@ class App(object):
         return f
 
     def db_lookup(self):
-        t = self.dbt
+        t = self.table
         return (lambda n, c: t.value(n, c)) if t is not None else None
 
     def set_layer_color(self, layer, color):
@@ -8700,6 +10201,7 @@ class App(object):
             t = DbTable(headers, rows, info, key)
             with self.lock:
                 self.dbt, self.db_error = t, ""
+                self.join()
             self.save(later=True)
             if not quiet:
                 self.note("info", "Database: %s - %d rows, %d feature numbers (column %s)" % (info, len(rows), len(t.by), key))
@@ -8713,14 +10215,21 @@ class App(object):
         finally:
             self.publish("db", {})
 
+    def load_db_file(self):
+        """The joined table, if it is a file: at start and for a project."""
+        c = self.s.get("db") or {}
+        if c.get("provider") == "file" and c.get("path") and os.path.isfile(c["path"]):
+            threading.Thread(target=self.db_load, kwargs={"quiet": True}, daemon=True).start()
+
     def db_clear(self):
         with self.lock:
             self.dbt = None
             self.db_error = ""
+            self.join()
         self.publish("db", {})
 
     def db_data(self):
-        t = self.dbt
+        t = self.table
         if t is None:
             return {"headers": [], "rows": {}, "key": ""}
         k = t.headers.index(t.key) if t.key in t.headers else -1
@@ -8815,17 +10324,17 @@ class App(object):
             base = os.path.splitext(d.path)[0]
             rows = [r["row"] for r in d.rows]
             origin = os.path.splitext(os.path.basename(d.csv_path))[0]
+            extra = self.feature_columns(fmt == "shp") if self.s["export_cols"] and fmt in ("gpkg", "geojson", "shp") else None
             if fmt == "gpkg":
-                n = export_gpkg(base + ".gpkg", rows, d.plan, self.s.get("crs"), origin,
-                                styles=self.layer_style_rules())
+                n = export_gpkg(base + ".gpkg", rows, d.plan, self.s.get("crs"), origin, self.layer_style_rules(), extra)
                 path = base + ".gpkg"
             elif fmt == "geojson":
-                n = export_geojson(base + ".geojson", rows, d.plan, self.s.get("crs"), origin)
+                n = export_geojson(base + ".geojson", rows, d.plan, self.s.get("crs"), origin, extra)
                 path = base + ".geojson"
             elif fmt == "shp":
                 prj = self.prj_wkt(self.s.get("crs"))
                 path = base + "_shp"
-                n = export_shp(path, rows, d.plan, self.s.get("crs"), origin, prj)
+                n = export_shp(path, rows, d.plan, self.s.get("crs"), origin, prj, extra)
                 if self.s.get("crs") and not prj:
                     self.note("warn", "Shapefiles written without .prj: the description of %s could not be fetched "
                                       "(no internet?). In QGIS, set the layers' coordinate system by hand." % self.s.get("crs"))
@@ -8898,6 +10407,10 @@ class UiServer(ThreadingHTTPServer):
         self.token = token
         self.closing = threading.Event()
 
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], ConnectionError):      # a window closed or loaded anew is no error
+            ThreadingHTTPServer.handle_error(self, request, client_address)
+
 
 class UiHandler(BaseHTTPRequestHandler):
     server_version = "AS4Field"
@@ -8925,6 +10438,12 @@ class UiHandler(BaseHTTPRequestHandler):
 
     def _json(self, obj, code=200):
         self._send(code, json.dumps(obj, separators=(",", ":")))
+
+    def _unexpected(self, exc):     # a bug: the window says so, the console shows where
+        if isinstance(exc, ConnectionError):
+            raise exc
+        traceback.print_exc()
+        return self._json({"error": "unexpected error, nothing was done: %s: %s" % (type(exc).__name__, exc)})
 
     def do_GET(self):
         u = urlparse(self.path)
@@ -8958,6 +10477,12 @@ class UiHandler(BaseHTTPRequestHandler):
                 return self._json(res)
             if u.path == "/api/db":
                 return self._json(app.db_state())
+            if u.path == "/api/sheet":
+                return self._json(app.sheet_state())
+            if u.path == "/api/finds":
+                return self._json({"fields": app.s["find_fields"], "rows": app.finds()})
+            if u.path == "/api/day":
+                return self._json(app.day_state())
             if u.path == "/api/db/data":
                 return self._json(app.db_data())
             if u.path == "/api/ping":
@@ -8966,6 +10491,8 @@ class UiHandler(BaseHTTPRequestHandler):
                 return self._events(app)
         except ValueError as exc:
             return self._json({"error": str(exc)})
+        except Exception as exc:
+            return self._unexpected(exc)
         return self._send(404, "{}")
 
     def _events(self, app):
@@ -9005,6 +10532,7 @@ class UiHandler(BaseHTTPRequestHandler):
         except ValueError:
             return self._json({"error": "bad request"}, 400)
         app = self.server.app
+        app.active = time.time()
         act = u.path[len("/api/"):] if u.path.startswith("/api/") else ""
         try:
             if act == "settings":
@@ -9023,7 +10551,71 @@ class UiHandler(BaseHTTPRequestHandler):
                     else:
                         app.s.update(crs="", crs_name="", crs_def="")
                 app.save()
-                return self._json({"ok": True, "settings": app.s})
+                return self._json({"ok": True, "settings": app.public()})
+            elif act == "project/new":
+                app.new_project(body.get("folder"), body.get("name"), bool(body.get("empty")))
+            elif act == "project/open":
+                path = body.get("path")
+                if not path:
+                    p = native_dialog("project", app.s.get("out_dir"))
+                    if p is None:
+                        return self._json({"error": "no file dialog here - type the path"})
+                    if not p:
+                        return self._json({"ok": True, "cancelled": True})
+                    path = p[0]
+                app.open_project(path)
+            elif act == "project/restore":
+                app.restore(str(body.get("path") or ""), str(body.get("folder") or ""))
+            elif act == "sheet/save":
+                return self._json({"ok": True, "warn": app.sheet_save(body.get("n"), body.get("values"))})
+            elif act == "sheet/fields":
+                app.sheet_fields(body.get("fields"), body.get("finds"))
+            elif act == "finds/save":
+                app.find_save(str(body.get("id") or ""), body.get("values"))
+            elif act == "table/save":
+                return self._json({"ok": True, "path": app.write_table("finds" if body.get("what") == "finds" else "features")})
+            elif act == "day/end":
+                return self._json({"ok": True, "res": app.day_end()})
+            elif act == "stake/aim":
+                return self._json({"ok": True, "s": app.stake_aim(body.get("name"))})
+            elif act == "stake/measure":
+                return self._json({"ok": True, "s": app.stake_measure()})
+            elif act == "stake/done":
+                return self._json(dict(app.stake_done(), ok=True))
+            elif act == "project/close":
+                app.close_project()
+            elif act == "instrument/use":
+                app.use_instrument(body.get("name") or "")
+            elif act == "instrument/save":
+                app.save_instrument(body.get("name"))
+            elif act == "instrument/file":
+                path, write = body.get("path"), bool(body.get("write"))
+                if not path:
+                    p = native_dialog("inssave" if write else "instrument", os.path.join(app.s["out_dir"], resolve_name(app.s["instrument"]) + INSTRUMENT_EXT) if write else app.s["out_dir"])
+                    if p is None:
+                        return self._json({"error": "no file dialog here - type the path"})
+                    if not p:
+                        return self._json({"ok": True, "cancelled": True})
+                    path = p[0]
+                return self._json({"ok": True, "name": app.instrument_file(path, write), "path": path})
+            elif act == "instrument/remove":
+                app.remove_instrument(body.get("name"))
+            elif act == "nextpt":
+                return self._json({"ok": True, "next_pt": app.next_point(body)})
+            elif act == "fixed/import":
+                path = body.get("path")
+                if not path:
+                    p = native_dialog("dataset", app.s.get("out_dir"))
+                    if p is None:
+                        return self._json({"error": "no file dialog here - type the path"})
+                    if not p:
+                        return self._json({"ok": True, "cancelled": True})
+                    path = p[0]
+                return self._json({"ok": True, "points": read_fixed(path, app.s), "name": os.path.basename(path)})
+            elif act == "fixed/save":
+                return self._json({"ok": True, "path": app.save_fixed()})
+            elif act == "heights":
+                return self._json({"ok": True, "r": app.fix_heights(body.get("row"), body.get("scope"), body.get("count"), body.get("was"), body.get("should"), bool(body.get("dry")))})
             elif act == "start":
                 if body:
                     app.update_settings(body)
@@ -9040,6 +10632,8 @@ class UiHandler(BaseHTTPRequestHandler):
                         return self._json({"ok": True, "cancelled": True})
                     path = p[0]
                 app.open_dataset(path)
+            elif act == "dataset/close":
+                app.close_dataset()
             elif act == "dataset/new":
                 app.new_dataset(body.get("folder"), body.get("name"))
             elif act == "edit/geom":
@@ -9067,12 +10661,18 @@ class UiHandler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, "msg": app.measure_remote()})
             elif act == "remote/test":
                 return self._json({"ok": True, "msg": app.remote_test()})
+            elif act == "station/wait":
+                app._st_wait = "stake" if app.stake else False
+            elif act == "station/keep":
+                app._st_ok = True
             elif act == "station/measure":
                 return self._json({"ok": True, "m": app.station_measure()})
+            elif act == "station/check":
+                return self._json({"ok": True, "c": app.station_check()})
             elif act == "station/compute":
                 return self._json({"ok": True, "r": app.station_compute(body.get("points") or [], body.get("hi"))})
             elif act == "station/set":
-                return self._json({"ok": True, "st": app.station_set(body.get("name"), body.get("st") or {}, bool(body.get("push")))})
+                return self._json({"ok": True, "st": app.station_set(body.get("name"), body.get("st") or {}, bool(body.get("push")), body.get("points") or [])})
             elif act == "edit/codesfrom":
                 path = body.get("path")
                 if not path:
@@ -9086,11 +10686,12 @@ class UiHandler(BaseHTTPRequestHandler):
             elif act == "edit/move":
                 return self._json({"ok": True, "msg": app.move_points(body.get("moves"))})
             elif act == "edit/addvertex":
-                return self._json({"ok": True, "msg": app.add_vertex(body.get("run"), body.get("pos"), body.get("x"), body.get("y"))})
-            elif act in ("edit", "delete", "undo"):
-                msg = app.edit({"edit": "id", "delete": "delete", "undo": "undo"}[act], body.get("row"), body.get("id"),
-                               body.get("code"))
-                return self._json({"ok": True, "msg": msg})
+                msg, row = app.add_vertex(body.get("run"), body.get("pos"), body.get("x"), body.get("y"), body.get("z"))
+                return self._json({"ok": True, "msg": msg, "row": row})
+            elif act == "edit":
+                return self._json({"ok": True, "msg": app.edit_point(body.get("row"), body, body.get("was"))})
+            elif act == "undo":
+                return self._json({"ok": True, "msg": app.undo()})
             elif act == "layers/add":
                 paths = body.get("paths")
                 if not paths:
@@ -9107,6 +10708,8 @@ class UiHandler(BaseHTTPRequestHandler):
                     return self._json({"error": "no file dialog here - type the path"})
                 return self._json({"path": p[0] if p else ""})
             elif act == "export":
+                if "cols" in body:
+                    app.update_settings({"export_cols": body["cols"]})
                 if body.get("fmt") == "csv":
                     d = app.dataset
                     if not d:
@@ -9166,7 +10769,7 @@ class UiHandler(BaseHTTPRequestHandler):
                 app.web_refresh(body.get("id"), body.get("bbox"))
             elif act == "open":
                 d = app.dataset
-                open_in_explorer(d.folder if d else app.s["out_dir"])
+                open_in_explorer(config_dir() if body.get("what") == "settings" else d.folder if d else app.s["out_dir"])
             elif act == "quit":
                 self._json({"ok": True})
                 threading.Thread(target=_shutdown, args=(self.server,), daemon=True).start()
@@ -9175,15 +10778,17 @@ class UiHandler(BaseHTTPRequestHandler):
                 return self._json({"error": "unknown action"}, 404)
         except ValueError as exc:
             return self._json({"error": str(exc)})
-        except OSError as exc:
-            return self._json({"error": "file problem: %s" % exc})
+        except Exception as exc:
+            if isinstance(exc, OSError) and not isinstance(exc, ConnectionError):
+                return self._json({"error": "file problem: %s" % exc})
+            return self._unexpected(exc)
         return self._json({"ok": True})
 
 
 def _shutdown(server):
     time.sleep(0.3)
     server.app.stop()
-    save_settings(server.app.s, server.app.settings_path)
+    server.app.save()
     server.closing.set()
     server.shutdown()
 
@@ -9219,9 +10824,7 @@ def main(argv=None):
         open_window(url)
         return 0
     app = App(load_settings(settings_path), settings_path)
-    dbc = app.s.get("db") or {}
-    if dbc.get("provider") == "file" and dbc.get("path") and os.path.isfile(dbc["path"]):
-        threading.Thread(target=app.db_load, kwargs={"quiet": True}, daemon=True).start()
+    app.load_db_file()
     token = secrets.token_urlsafe(18)
     server = None
     for port in [args.ui_port] + list(range(args.ui_port + 1, args.ui_port + 20)) + [0]:
@@ -9249,7 +10852,7 @@ def main(argv=None):
         pass
     finally:
         app.stop()
-        save_settings(app.s, settings_path)
+        app.save()
         server.closing.set()
         try:
             os.remove(_instance_file())
@@ -9276,7 +10879,7 @@ PAGE = r"""<!doctype html>
 <style>
 :root{
   --bg:#f3f4f6; --panel:#ffffff; --panel2:#f7f8fa; --line:#e3e6eb; --line2:#d3d8df;
-  --text:#111827; --muted:#6b7280; --faint:#9aa1ad;
+  --text:#111827; --muted:#545c69; --faint:#7b8391;
   --accent:#0d7a6f; --accent-2:#0a6359; --accent-soft:#e3f3f0; --on-accent:#fff;
   --warn:#a85800; --warn-soft:#fdf0d8; --err:#b42318; --err-soft:#fde5e3; --ok:#0f7a3d;
   --violet:#6d3fd6; --violet-soft:#efe9fd; --blue:#1d5fd1; --blue-soft:#e6eefc; --amber:#b56f00; --amber-soft:#fdf0d8;
@@ -9288,7 +10891,7 @@ PAGE = r"""<!doctype html>
 }
 [data-theme="dark"]{
   --bg:#0e1114; --panel:#161a1f; --panel2:#1b2026; --line:#262c34; --line2:#333b45;
-  --text:#e7e9ec; --muted:#9aa3ae; --faint:#69727e;
+  --text:#e7e9ec; --muted:#a9b1bb; --faint:#7d8692;
   --accent:#2bc4b0; --accent-2:#5fd8c7; --accent-soft:#11302c; --on-accent:#05211d;
   --warn:#f0b04a; --warn-soft:#2e2412; --err:#ff7a6e; --err-soft:#33171a; --ok:#4ad07f;
   --violet:#b19cff; --violet-soft:#231c3a; --blue:#7fb0ff; --blue-soft:#14223a; --amber:#f0b04a; --amber-soft:#2e2412;
@@ -9300,9 +10903,11 @@ PAGE = r"""<!doctype html>
 html,body{height:100%;margin:0}
 body{background:var(--bg);color:var(--text);font:14px/1.45 var(--sans);-webkit-font-smoothing:antialiased;overflow:hidden}
 button,input,select{font:inherit;color:inherit}
+button:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 .mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
 .muted{color:var(--muted)}
 .hidden{display:none!important}
+.wait{pointer-events:none}
 
 .top{height:54px;display:flex;align-items:center;gap:14px;padding:0 14px;background:var(--panel);border-bottom:1px solid var(--line);position:relative;z-index:6}
 .brand{display:flex;align-items:center;gap:9px;font-weight:700;font-size:15.5px;white-space:nowrap}
@@ -9330,17 +10935,33 @@ button,input,select{font:inherit;color:inherit}
 .tabs{display:flex;gap:4px;padding:10px 12px 0}
 .tabs button{flex:1;border:0;background:transparent;padding:8px 2px;border-radius:9px 9px 0 0;cursor:pointer;color:var(--muted);font-weight:600;font-size:13px;border-bottom:2px solid transparent;white-space:nowrap}
 .tabs button.on{color:var(--text);border-bottom-color:var(--accent)}
-.side-scroll{overflow:auto;padding:12px;display:flex;flex-direction:column;gap:12px;flex:1;border-top:1px solid var(--line)}
-.side-foot{padding:12px;border-top:1px solid var(--line)}
-.card{background:var(--panel2);border:1px solid var(--line);border-radius:13px}
-.card-h{display:flex;align-items:center;gap:8px;padding:11px 13px 3px;font-weight:650;font-size:12px;letter-spacing:.35px;text-transform:uppercase;color:var(--muted)}
-.card-h .spacer{flex:1}
-.card-b{padding:8px 13px 13px;display:flex;flex-direction:column;gap:10px}
+.side-scroll{overflow:auto;padding:10px;display:flex;flex-direction:column;gap:6px;flex:1;border-top:1px solid var(--line)}
+.side-scroll>*{flex:none}
+.side-foot{padding:10px;border-top:1px solid var(--line)}
+.card{background:var(--panel2);border:1px solid var(--line);border-radius:12px}
+.card-h{display:flex;align-items:center}
+.g-b{flex:1;min-width:0;min-height:42px;display:flex;align-items:center;gap:8px;padding:0 12px 0 9px;border:0;border-radius:11px;background:transparent;cursor:pointer;text-align:left}
+.g-b:hover{background:var(--bg)}
+.g-b svg{width:16px;height:16px;flex:none;color:var(--faint)}
+.card.open .g-b svg{transform:rotate(90deg)}
+.g-t{font-weight:650;font-size:13.5px;white-space:nowrap}
+.g-s{flex:1;min-width:0;text-align:right;color:var(--muted);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.g-s.warn{color:var(--warn);font-weight:600}
+.g-q{flex:none;width:30px;height:30px;margin-right:6px;border:0;border-radius:50%;background:transparent;color:var(--faint);font-weight:700;cursor:pointer}
+.g-q:hover,.asked .g-q{background:var(--accent-soft);color:var(--accent)}
+.card-b>:empty,#cursor:empty,.card.open .g-s,.card:not(.open)>.card-b,.card:not(.open) .g-q,.card:not(.asked) .help{display:none}
+.card-b{padding:2px 12px 12px;display:flex;flex-direction:column;gap:10px}
+.help{font-size:12.5px;line-height:1.5;color:var(--text);background:var(--accent-soft);border-radius:9px;padding:8px 11px}
+.more summary{list-style:none;display:flex;align-items:center;gap:9px;min-height:30px;padding-left:3px;color:var(--muted);font-size:12.5px;font-weight:600;cursor:pointer}
+.more summary::-webkit-details-marker{display:none}
+.more summary::before{content:"";width:6px;height:6px;border:solid currentColor;border-width:0 1.8px 1.8px 0;transform:rotate(-45deg);flex:none}
+.more[open] summary::before{transform:rotate(45deg)}
+.more>.col{padding-top:6px}
 label.f{display:flex;flex-direction:column;gap:5px;font-size:12.5px;color:var(--muted);font-weight:550}
 .row{display:flex;gap:8px;align-items:flex-end}
 .row>*{flex:1;min-width:0}
 .row>.iconbtn,.row>.btn{flex:none}
-input:not([type]),input[type=text],input[type=number],select{width:100%;height:35px;padding:0 10px;border-radius:9px;border:1px solid var(--line2);background:var(--panel);outline:none}
+input:not([type]),input[type=text],input[type=search],input[type=number],select{width:100%;height:35px;padding:0 10px;border-radius:9px;border:1px solid var(--line2);background:var(--panel);outline:none}
 input:focus,select:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
 input:disabled,select:disabled{opacity:.6}
 input[type=range]{width:100%;accent-color:var(--accent)}
@@ -9365,12 +10986,26 @@ input[type=range]{width:100%;accent-color:var(--accent)}
 .btn.big{height:46px;width:100%;font-size:15px;border-radius:12px}
 .btn.stop{background:var(--err-soft);border-color:transparent;color:var(--err)}
 .btn:disabled{opacity:.5;cursor:default}
-.btns{display:flex;gap:8px;flex-wrap:wrap}
+.col{display:flex;flex-direction:column;gap:9px}.btns{display:flex;gap:8px;flex-wrap:wrap}
 .btns .btn{flex:1}
+.btn.dots{flex:none;width:40px;padding:0;font-size:16px}
+.chipset{display:flex;flex-wrap:wrap;gap:5px}.chipset span{display:contents}
+.chipset button{height:31px;padding:0 11px;border:1px dashed var(--faint);border-radius:999px;background:var(--panel);cursor:pointer;font-size:12.5px;font-weight:600}.chipset span button{font-family:var(--mono)}
+.chipset button:hover{border-color:var(--accent);color:var(--accent)}
+.acts{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:10px;background:var(--panel);overflow:hidden}
+.acts button{display:flex;align-items:center;gap:10px;min-height:38px;padding:0 11px;border:0;background:transparent;cursor:pointer;text-align:left}
+.acts button+button{border-top:1px solid var(--line)}
+.acts button:hover{background:var(--panel2)}
+.acts b{font-weight:600;white-space:nowrap}.acts span{margin-left:auto;color:var(--muted);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.menu{position:fixed;z-index:25;display:flex;flex-direction:column;min-width:170px;padding:5px;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:0 10px 30px rgba(0,0,0,.22)}
+.menu button{min-height:36px;padding:0 12px;border:0;border-radius:8px;background:transparent;cursor:pointer;text-align:left;font-size:13.5px}
+.menu button:hover,.menu button:focus-visible{background:var(--bg);outline:0}
+.menu button:disabled{opacity:.45;cursor:default}.menu .danger{color:var(--err)}
 .path{display:flex;align-items:center;gap:6px;font-family:var(--mono);font-size:12px;color:var(--muted);background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:5px 6px 5px 9px}
 .path b{color:var(--text);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
 .mini{border:0;background:transparent;color:var(--muted);cursor:pointer;border-radius:6px;padding:3px 6px;font-size:12px}
 .mini:hover{background:var(--bg);color:var(--text)}
+.mini.link{padding:0;color:var(--accent);font-weight:650;background:none}
 
 /* layers list */
 .lay{border:1px solid var(--line);border-radius:10px;background:var(--panel);overflow:hidden}
@@ -9392,9 +11027,13 @@ input[type=range]{width:100%;accent-color:var(--accent)}
 .mapbox{position:relative;flex:1;min-height:0;overflow:hidden;background:var(--plan-bg)}
 #plan{position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:grab;display:block}
 #plan.dragging{cursor:grabbing}
-.tools{position:absolute;right:12px;top:12px;display:flex;flex-direction:column;gap:6px;z-index:3}
-.tools .iconbtn{box-shadow:var(--shadow)}
-.tools .sep{height:6px}
+.tools{position:absolute;right:12px;top:12px;bottom:12px;display:flex;flex-flow:column wrap-reverse;align-content:flex-start;gap:8px;z-index:3;pointer-events:none}
+.tools>*{pointer-events:auto}
+.tgr{display:flex;flex-direction:column;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);overflow:hidden}
+.tgr .iconbtn{border:0;border-radius:0}.tgr .iconbtn+.iconbtn{border-top:1px solid var(--line)}
+.pickbar{position:absolute;left:50%;bottom:52px;transform:translateX(-50%);z-index:6;display:flex;align-items:center;gap:10px;max-width:calc(100% - 24px);padding:8px 8px 8px 14px;border-radius:12px;background:#e0662f;color:#fff;font-weight:650;font-size:14px;box-shadow:0 6px 22px rgba(0,0,0,.35)}
+.pickbar button{border:0;border-radius:8px;padding:8px 14px;font-weight:650;background:#fff;color:#a8400f;cursor:pointer}
+#plan.picking{cursor:crosshair!important}
 .coord{position:absolute;left:12px;bottom:12px;display:flex;gap:8px;align-items:center;z-index:3}
 .chipbox{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:5px 9px;font-size:12px;box-shadow:var(--shadow)}
 .scale{display:flex;flex-direction:column;align-items:flex-start;gap:2px}
@@ -9402,8 +11041,10 @@ input[type=range]{width:100%;accent-color:var(--accent)}
 .attr{position:absolute;right:8px;bottom:6px;font-size:11px;color:var(--muted);background:var(--plan-halo);padding:1px 6px;border-radius:6px;z-index:3;max-width:60%;text-align:right}
 .attr a{color:inherit}
 
-.last{position:absolute;left:12px;top:12px;width:min(390px,calc(100% - 80px));z-index:3;background:var(--panel);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow);overflow:hidden}
-.last-h{display:flex;align-items:center;gap:8px;padding:9px 12px 0;font-size:11.5px;font-weight:650;letter-spacing:.35px;text-transform:uppercase;color:var(--muted)}
+.last{position:absolute;left:12px;top:12px;width:min(390px,calc(100% - 76px));max-height:calc(100% - 66px);display:flex;flex-direction:column;overflow:hidden auto;z-index:3;background:var(--panel);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow)}
+#lastMain{min-height:38px;overflow:hidden auto}     /* scrolls, so that Measure stays in sight */
+.last-h{display:flex;align-items:center;gap:7px;padding:8px 8px 0 12px;font-size:12.5px;font-weight:650;color:var(--muted)}
+.last-h .muted{font-weight:500}
 .last-b{padding:4px 12px 12px;display:flex;flex-direction:column;gap:8px}
 .pid{font-family:var(--mono);font-size:30px;line-height:1.1;font-weight:650;letter-spacing:.4px;word-break:break-all}
 .pid .f{color:var(--text)} .pid .l{color:#1f9d4a} .pid .s{color:#2f7fe0} .pid .q{color:var(--muted)}
@@ -9424,17 +11065,20 @@ input[type=range]{width:100%;accent-color:var(--accent)}
 .next b{font-family:var(--mono);font-size:17px;color:var(--text)}
 
 /* popover */
-.pop{position:absolute;z-index:5;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:0 10px 30px rgba(0,0,0,.18);padding:11px 12px;min-width:230px;max-width:320px;font-size:13px;display:flex;flex-direction:column;gap:8px}
-.pop h4{margin:0;font-family:var(--mono);font-size:16px}
+.pop{position:absolute;z-index:5;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:0 10px 30px rgba(0,0,0,.18);padding:11px 12px;min-width:230px;max-width:320px;max-height:calc(100% - 16px);overflow:auto;font-size:13px;display:flex;flex-direction:column;gap:8px}.pop>*{flex-shrink:0}
+.pop-h{display:flex;align-items:center;gap:12px;margin-right:24px}.pop-h h4{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}.pop-h .toggle{gap:7px;font-size:12.5px;color:var(--muted)}
+.pop .kv.ed{gap:5px 10px;align-items:center}.pop .kv input{height:31px;padding:2px 8px;font-weight:600;font-size:13px}.pop .kv i{grid-column:1/-1;font-style:normal;font-size:11.5px;color:var(--muted);margin-bottom:2px}button.chip{font:inherit;font-size:12px;font-weight:600;cursor:pointer}button.chip:hover{border-color:var(--accent);color:var(--accent)}
+.pop h4{margin:0;font-family:var(--mono);font-size:16px}.pop h5{margin:0;font-size:13.5px}
 .pop .kv{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;font-size:12.5px}
 .pop .kv span{color:var(--muted)}
 .pop .kv b{font-family:var(--mono);font-weight:600}
 .pop .x{position:absolute;right:6px;top:6px}
 
 /* drawer */
-.drawer{border-top:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;height:280px;min-height:0}
+.drawer{border-top:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;height:min(280px,36vh);min-height:0}
 .drawer-h{display:flex;align-items:center;gap:10px;padding:8px 12px;border-bottom:1px solid var(--line)}
-.drawer-h h3{margin:0;font-size:14px}
+#rowsInfo{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.drawer-h .toggle{white-space:nowrap}
 .drawer-h input{max-width:220px;height:31px}
 .scroll{overflow:auto;flex:1;min-height:0}
 table{width:100%;border-collapse:collapse;font-size:12.5px}
@@ -9449,10 +11093,12 @@ table.dbt td{max-width:260px;overflow:hidden;text-overflow:ellipsis}
 table.dbt tr{cursor:pointer} table.dbt th{white-space:nowrap;height:31px;box-sizing:border-box} table.dbt th[draggable]{cursor:grab}
 table.dbt tr.dbf th{top:31px;padding:3px 4px} table.dbt tr.dbf input{height:24px;padding:1px 5px;font-size:11.5px;min-width:60px;width:100%} table.dbt tr.off td{color:var(--muted)} table.dbt tr.sel td{background:var(--accent-soft)}
 #dDb:focus{outline:none}
-.lysel{display:grid;grid-template-columns:repeat(4,1fr);gap:5px;align-items:center;padding:6px;border:1px solid var(--line);border-radius:9px;font-size:12px}
-.lysel.on{border-color:var(--accent);background:var(--accent-soft)}
-.lysel-t{grid-column:1/-1;color:var(--muted);font-weight:600}
-.lysel .btn{height:30px;padding:0 4px;font-size:12px}
+.lypane .lylist{flex:1 0 200px;min-height:200px;height:0;overflow:auto;border:1px solid var(--line);border-radius:10px;background:var(--panel)}
+.lypane .row{align-items:center}.lypane .row .seg{flex:none}
+.lysel{display:flex;align-items:center;gap:5px;height:40px;padding:0 5px 0 11px;border:1px solid var(--line);border-radius:10px;font-size:12.5px;color:var(--muted)}
+.lysel.on{border-color:transparent;background:var(--accent-soft);color:var(--text)}
+.lysel span{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lysel .btn{height:30px;padding:0 9px;font-size:12.5px;border-radius:8px}.lysel .dots{width:32px;padding:0;font-size:15px}
 .ly-g.gs{background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent)}
 .ly-gbar{display:flex;gap:6px;align-items:center;font-size:12px;padding:3px 6px}
 td.idc .sub{font-family:var(--sans);font-weight:500;font-size:11.5px;color:var(--muted);white-space:normal}
@@ -9475,7 +11121,7 @@ tr.sel td{background:var(--accent-soft)!important}
 @keyframes up{from{transform:translateY(8px);opacity:0}}
 .veil{position:fixed;inset:0;background:rgba(10,14,20,.45);display:none;place-items:center;z-index:30}
 .veil.on{display:grid}
-.modal{background:var(--panel);border-radius:16px;padding:20px;width:min(430px,92vw);display:flex;flex-direction:column;gap:12px;box-shadow:0 20px 50px rgba(0,0,0,.3)}
+.modal{max-height:calc(100vh - 16px);overflow:auto;background:var(--panel);border-radius:16px;padding:20px;width:min(430px,92vw);display:flex;flex-direction:column;gap:12px;box-shadow:0 20px 50px rgba(0,0,0,.3)}
 .modal h3{margin:0}
 .lost{display:none;background:var(--err-soft);color:var(--err);text-align:center;padding:5px;font-size:13px;font-weight:600}
 .lost.on{display:block}
@@ -9490,7 +11136,6 @@ tr.sel td{background:var(--accent-soft)!important}
 .tip .kv b{font-family:var(--mono);font-weight:600}
 .tip-db{border-top:1px dashed var(--line);padding-top:4px;margin-top:2px}
 .tip-db .kv b{font-family:inherit;font-weight:600}
-.lylist{display:flex;flex-direction:column;gap:3px}
 .sw.pick{cursor:pointer;width:14px;height:14px;border-radius:4px;box-shadow:0 0 0 1px var(--line)}
 .sw.pick:hover{box-shadow:0 0 0 2px var(--accent)}
 .sw.own{box-shadow:0 0 0 2px var(--text)}
@@ -9501,24 +11146,26 @@ tr.sel td{background:var(--accent-soft)!important}
 .symz{display:grid;grid-template-columns:1fr 84px 70px;gap:4px 8px;align-items:center;font-size:12.5px}
 .symz input{height:28px;padding:2px 6px}
 .symz .h{color:var(--muted);font-size:11px}
-.livecode{display:flex;flex-direction:column;gap:6px;margin:4px 12px 10px;padding-top:8px;border-top:1px dashed var(--line);font-size:12px;color:var(--muted)}
-#last:has(#liveCodeBox:not([style*="none"])) #lastMain .next{display:none}
-.np-h{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.mini-seg{display:inline-flex;width:auto;margin-left:4px}.mini-seg button{padding:2px 8px;font-size:11.5px;height:24px}.np-h .tg{margin-left:auto;display:flex;align-items:center;gap:4px;cursor:pointer}
-.np-row{display:flex;gap:4px;align-items:center;flex-wrap:wrap}.np-row input,.np-row select{height:28px;padding:2px 5px;font-weight:650}
-#npF{width:62px}#npC{width:30px;text-align:center;color:#1f9d4a}#npS{flex:1;min-width:0;width:auto;color:#2f7fe0}#npN{width:58px}
-.np-id{font-weight:700;color:var(--text);font-size:13px}.np-go{display:flex;gap:6px;align-items:center}
-.stpts{display:flex;flex-direction:column;gap:6px}.stp{border:1px solid var(--line);border-radius:8px;padding:6px;display:flex;flex-direction:column;gap:4px;font-size:12px}
-.stp.off{opacity:.55}.stp .r{display:flex;gap:4px;align-items:center}.stp input{height:26px;padding:2px 5px;min-width:0}.stp input.n{width:70px}.stp input.c{flex:1}
-.stp .m{color:var(--muted)}.stp .m.ok{color:var(--text)}
-.stres table{width:100%;border-collapse:collapse;font-size:12px}.stres td,.stres th{padding:2px 4px;text-align:right}.stres td:first-child,.stres th:first-child{text-align:left}
-.stres .big{color:#c0392b;font-weight:700}
-.stacc{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:8px;margin:2px 0 8px}.stacc div{display:grid;grid-template-columns:1fr auto;padding:6px 8px;border-top:1px solid var(--line);font-size:12.5px}.stacc div:first-child{border-top:0}
-.stacc b{font-family:var(--mono);font-size:13px}.stacc small{grid-column:1/3;color:var(--muted);font-size:11px}
-.livecode #liveCode{width:80px}
-.livecode.on input{border-color:var(--accent);color:var(--text)}
-.ly{display:flex;align-items:center;gap:7px;padding:5px 6px;border:1px solid var(--line);border-radius:9px;background:var(--panel);cursor:pointer;user-select:none}
-.ly:hover{border-color:var(--faint)}
-.ly.hl{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)}
+.livecode{flex:none;display:flex;flex-direction:column;gap:7px;margin:2px 12px 7px;padding-top:9px;border-top:1px solid var(--line);font-size:12.5px;color:var(--muted)}
+.np-h{display:flex;align-items:center;gap:7px;font-weight:650}.np-h label{margin-left:auto;font-weight:500}.mini-seg{border-radius:8px;padding:2px;gap:2px}.mini-seg button{padding:0 8px;font-size:12px;height:24px;border-radius:6px}
+.np-row{display:flex;gap:5px;align-items:center}.np-row input,.np-row select{height:32px;padding:2px 6px;font-weight:650;font-size:14px}
+#npF{width:70px}#npC{width:34px;text-align:center;color:#1f9d4a}#npS{flex:1;min-width:0;width:auto;color:#2f7fe0;font-size:13px}#npN{width:60px}
+.np-go{display:flex;gap:6px;align-items:center}.np-go .btn{flex:1;height:40px}.np-go input{height:40px}
+.stpts{display:flex;flex-direction:column;gap:6px}.stpts:empty{display:none}
+.stp{border:1px solid var(--line);border-radius:10px;background:var(--panel);padding:6px 5px 6px 9px;display:flex;flex-direction:column;gap:5px}
+.stp.off{opacity:.55}.stp .r{display:flex;gap:5px;align-items:center}.stp input[type=checkbox]{width:17px;height:17px;margin:0;accent-color:var(--accent);flex:none}
+.stp .nm{flex:1;min-width:0;font-family:var(--mono);font-weight:650;font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.stp .r .btn{height:30px;padding:0 11px;font-size:12.5px}.stp input.c{flex:1}.stp input.c,.stp input.n{height:30px;padding:2px 6px;min-width:0;font-size:12px}.stp input.n{width:66px}
+.stp .m{font-size:12px;color:var(--muted);line-height:1.4}.stp .m.ok::before{content:"✓ ";color:var(--ok);font-weight:700}
+#stSetRow{scroll-margin:14px}.stres{display:flex;flex-direction:column;gap:9px}.stres table{width:100%;border-collapse:collapse;font-size:12px}.stres td,.stres th{padding:3px 4px;text-align:right;font-family:var(--mono)}.stres th{font-family:inherit;text-transform:none;position:static;background:none}.stres td:first-child,.stres th:first-child{text-align:left}
+.big{color:var(--err);font-weight:700}
+.cur{display:flex;align-items:baseline;gap:9px;color:var(--muted);font-size:12.5px}.cur b{font-family:var(--mono);font-size:20px;color:var(--text)}
+.livecode #liveCode{width:92px}
+.livecode.on #liveCode{border-color:var(--accent);color:var(--text)}
+.ly{display:flex;align-items:center;gap:7px;padding:5px 5px 5px 7px;cursor:pointer;user-select:none}
+.ly+.ly,.ly-sub+.ly{border-top:1px solid var(--line)}
+.ly:hover{background:var(--panel2)}
+.ly.hl{background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent)}
 .ly.off{opacity:.5}
 .ly.off .ly-n b{text-decoration:line-through}
 .ly .eye{border:0;background:transparent;color:var(--muted);cursor:pointer;padding:2px;border-radius:6px;display:grid;place-items:center;flex:none}
@@ -9533,9 +11180,9 @@ tr.sel td{background:var(--accent-soft)!important}
 .ly-g:hover,.ly-g.sel{background:var(--bg)}
 .ly-g b{font-family:var(--mono);font-weight:600}
 .ly-g small{margin-left:auto;color:var(--muted)}
-.ly-sec{font-size:11px;font-weight:650;letter-spacing:.3px;text-transform:uppercase;color:var(--faint);margin:8px 0 2px}
-.measbox{position:absolute;left:50%;transform:translateX(-50%);bottom:56px;z-index:4;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);padding:8px 10px 8px 12px;font-size:12.5px;display:flex;align-items:center;gap:6px;width:max-content;max-width:calc(100% - 120px)}
-.measbox span{flex:1;min-width:0}
+.ly-sec{font-size:12px;font-weight:650;color:var(--faint);padding:10px 10px 4px;border-top:1px solid var(--line)}
+.measbox{position:absolute;left:50%;transform:translateX(-50%);bottom:56px;z-index:4;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);padding:8px 8px 8px 14px;font-size:13px;display:flex;flex-wrap:wrap;align-items:center;gap:8px;width:max-content;max-width:calc(100% - 24px)}
+.measbox>span{flex:1;min-width:0;white-space:nowrap}.measbox>.btn{height:33px;padding:0 11px;font-size:12.5px}
 .tag.pt{display:inline-flex;align-items:center;gap:5px;background:transparent;border:1px solid var(--line);color:var(--text)}
 .tag.pt i{width:8px;height:8px;border-radius:50%;background:var(--tc,var(--muted));box-shadow:0 0 0 1px rgba(0,0,0,.15)}
 .tag.man{background:#f59e0b22;color:#b45309;border:1px solid #f59e0b66}
@@ -9543,132 +11190,232 @@ tr.sel td{background:var(--accent-soft)!important}
 .finderlog{font-size:11.5px;line-height:1.5;color:var(--muted);max-height:220px;overflow:auto;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;min-height:40px}
 .measbox b{font-family:var(--mono)}
 #plan.measuring{cursor:crosshair}
-.keys{display:grid;grid-template-columns:auto 1fr;gap:5px 14px;font-size:13px}
-.keys kbd{font-family:var(--mono);font-size:12px;background:var(--bg);border:1px solid var(--line);border-bottom-width:2px;border-radius:6px;padding:1px 6px;justify-self:start}
+.modal.wide{width:min(780px,94vw)}.keys{columns:2 300px;column-gap:34px;font-size:13px}
+.keys div{display:flex;align-items:center;gap:11px;min-height:31px;break-inside:avoid}.keys i{flex:none;width:20px;font-style:normal;font-weight:750;font-size:12px;color:var(--muted)}.keys svg{width:18px;height:18px;display:block}.keys span{flex:1}
+.keys kbd{font-family:var(--mono);font-size:12px;background:var(--bg);border:1px solid var(--line);border-bottom-width:2px;border-radius:6px;padding:1px 6px;white-space:nowrap}
 
 /* 3D */
-.leg3d{position:absolute;left:12px;bottom:56px;z-index:3;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);padding:9px 11px;display:flex;flex-direction:column;gap:7px;width:250px;font-size:12px}
-.leg3d .ramp{height:10px;border-radius:5px;background:linear-gradient(90deg,#2c7bb6,#00a6ca,#00ccbc,#90eb9d,#ffff8c,#f9d057,#f29e2e,#e76818,#d7191c)}
-.leg3d .rl{display:flex;justify-content:space-between;font-family:var(--mono);font-size:11.5px;color:var(--muted)}
-.leg3d .nz{display:flex;align-items:center;gap:7px}
-.leg3d .nz i{width:22px;height:3px;border-radius:2px;background:#e0218a;display:inline-block}
-.leg3d .row{align-items:center}
+.leg3d{position:absolute;right:60px;top:12px;z-index:3;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);padding:9px 10px 10px;display:flex;flex-direction:column;gap:8px;width:172px;font-size:12px;color:var(--muted)}
+.leg3d .ramp{height:9px;border-radius:5px;background:linear-gradient(90deg,#2c7bb6,#00a6ca,#00ccbc,#90eb9d,#ffff8c,#f9d057,#f29e2e,#e76818,#d7191c)}
+.leg3d .rl{display:flex;justify-content:space-between;font-family:var(--mono);font-size:11.5px;margin-top:2px}
+.tight .leg3d{top:auto;right:auto;left:8px;bottom:48px;z-index:2}
+.exr{display:flex;align-items:center;gap:6px;white-space:nowrap}.exr input{min-width:0;flex:1}
 .iconbtn.txt{font-weight:750;font-size:12.5px}
-@media (max-width:900px){.layout,.layout.noside{grid-template-columns:1fr}.side{position:absolute;z-index:8;top:54px;bottom:0;width:min(360px,92vw);box-shadow:var(--shadow)}.layout.noside .side{display:none}.last{width:calc(100% - 70px)}.pid{font-size:24px}.drawer{height:220px}}
-</style>
+@media (max-width:760px){.side{position:absolute;z-index:8;top:54px;bottom:0;width:min(360px,92vw);box-shadow:var(--shadow)}.layout.noside .side{display:none}.last{width:calc(100% - 70px)}.pid{font-size:24px}.proj span{display:none}.layout.picking .side{display:none}}
+/* small screens in the field (e.g. 1024 x 768, or a larger one scaled to 125-150 %) */
+.proj{display:flex;align-items:center;gap:7px;height:32px;padding:0 10px;border:1px solid var(--line);border-radius:10px;background:var(--panel);cursor:pointer;font-weight:600;font-size:13px;min-width:0;max-width:230px}
+.proj:hover{background:var(--bg)}.proj svg{width:16px;height:16px;flex:none}.proj span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.proj.none{color:var(--muted);font-weight:500}
+.plist{display:flex;flex-direction:column;gap:4px;max-height:40vh;overflow:auto}
+.plist button{display:flex;flex-direction:column;align-items:flex-start;gap:1px;border:1px solid var(--line);background:var(--panel);border-radius:10px;padding:7px 10px;cursor:pointer;text-align:left;min-width:0}
+.plist button:hover{background:var(--bg)}.plist small{color:var(--muted);font-size:11.5px;word-break:break-all}
+.fixl{display:flex;flex-direction:column;max-height:230px;overflow:auto;border:1px solid var(--line);border-radius:10px;background:var(--panel);font-size:12.5px}.fixl:empty{display:none}
+.fixl div{display:flex;align-items:center;gap:6px;min-height:32px;padding:0 5px 0 10px;cursor:pointer}.fixl div+div{border-top:1px solid var(--line)}.fixl div:hover{background:var(--panel2)}
+.side .xyz b{font-size:11.5px}.fixl b{font-family:var(--mono);flex:none}.fixl span{flex:1;min-width:0;color:var(--muted);font-family:var(--mono);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:right}
+.fixl .on{background:var(--accent-soft)}.fixl .gr{background:var(--panel2);position:sticky;top:0}.fixl .gr b{font-family:inherit}
+.measbox .gh{display:block;margin-bottom:7px;white-space:normal;color:var(--muted)}.measbox .gh b{color:var(--plan-hl);font-size:15px;line-height:1}.measbox .gf{display:flex;flex-wrap:wrap;gap:7px 11px}.measbox label{display:flex;align-items:center;gap:5px;color:var(--muted)}.measbox label input{height:31px;padding:2px 6px}.measbox input.no{border-color:var(--err);box-shadow:0 0 0 3px var(--err-soft)}
+.stk{display:flex;flex-direction:column;gap:2px;font-size:17px}.stk b{font-family:var(--mono)}
+.shf{display:grid;grid-template-columns:1fr 1fr;gap:8px}.shf .w{grid-column:span 2}textarea{font:inherit;font-weight:500;resize:vertical;border:1px solid var(--line2);border-radius:9px;padding:6px 9px;background:var(--panel);color:var(--text);width:100%;box-sizing:border-box}
+.fldl{display:flex;flex-direction:column;gap:4px}.fldl .row{align-items:center}.fldl select{flex:none!important;width:110px}.fldl .mini{flex:none!important}.modal>*{flex-shrink:0}.printing .last,.placing .last{visibility:hidden}
+.np-q{display:flex;flex-wrap:wrap;gap:4px}.np-q button{height:30px;padding:0 8px;border:1px solid var(--line2);border-radius:8px;background:var(--panel);cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text);white-space:nowrap}.np-q button.on{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}.np-q button:disabled{opacity:.4}.np-q i{flex:1}
+.ids{display:flex;flex-wrap:wrap}.ids .mini{padding:2px 5px;color:inherit}.toggle.off{opacity:.5}.unit{display:flex;align-items:center;gap:8px;font-size:13px}.unit span{flex:1}.unit input,.unit select{width:86px!important;height:32px!important;flex:none}.unit input{text-align:right}.unit .wide{width:128px!important;text-align:left}
+.dbt .ed{min-width:70px;background:var(--bg);cursor:text}.dbt .ed:focus{outline:2px solid var(--accent);outline-offset:-2px;white-space:normal;max-width:420px;min-width:160px}.dbt td .mini{padding:0 5px;color:var(--faint)}.dbt td.num{text-align:right;font-family:var(--mono)}
+.prn{display:flex;gap:6px;align-items:center;flex-wrap:wrap}.prn select,.prn input{width:auto;height:32px}.prn input{width:150px}
+#print{display:none}
+.tgp{position:relative;width:210mm;height:297mm;page-break-after:always;overflow:hidden}.tag1{position:absolute;box-sizing:border-box;border:.2mm dashed #999;padding:3.5mm 5mm;overflow:hidden;line-height:1.3;color:#000;font-family:Arial,Helvetica,sans-serif}
+.t1{display:flex;justify-content:space-between;color:#333}.t2{display:flex;justify-content:space-between;font-size:1.55em;margin:1mm 0}.t3{color:#333;font-size:.85em;margin-top:1mm}.planp{display:block;page-break-after:avoid}
+@media print{html,body{height:auto;overflow:visible;background:#fff}body.paper>*:not(#print){display:none!important}#print{display:block}}
+#npSt{flex:none;display:flex;flex-wrap:wrap;gap:3px 16px;margin:0 12px 11px;font-size:12.5px;color:var(--muted)}#npSt b,.tgt b{color:var(--text)}.ok{color:var(--ok)}.bad{color:var(--err);font-weight:700}.wrn{color:var(--warn);font-weight:650}
+.tgt{border:0;background:none;padding:2px 0;color:var(--muted);font-size:12.5px;text-align:left;cursor:pointer}.tgt:hover,.tgt:hover b{color:var(--accent)}
+.last.staking .livecode{display:none!important}
+@media (max-width:1150px){.layout{grid-template-columns:310px 1fr}#rowsInfo,.file{display:none}.tabs{padding:8px 6px 0;gap:0}.tabs button{font-size:12px}.side-scroll{padding:8px}.card-b{padding:2px 10px 10px}}
+.low .np-q,.low .last:not(.staking) .last-h,.low #lastMain .chips,.low #lastMain .xyz,.low #lastMain .alert.info{display:none!important}.low .last-b{padding-top:9px}
+@media (max-width:760px){.layout,.layout.noside{grid-template-columns:1fr}}
+@media (max-width:900px){table.mt{table-layout:auto}table.mt td,table.mt th{padding-left:5px;padding-right:5px}}
+@media (max-height:760px){.top{height:44px}.layout{height:calc(100% - 44px)}.side{top:44px}.tools{top:8px;right:8px;bottom:8px;gap:6px}.tgr .iconbtn{width:34px;height:34px}.leg3d{top:8px;right:52px}.last{left:8px;top:8px;width:min(350px,calc(100% - 100px));max-height:calc(100% - 58px)}.pid{font-size:22px}.last-b{gap:6px;padding:2px 10px 9px}.livecode{gap:6px;margin:0 10px 6px;padding-top:7px}#npSt{margin:0 10px 8px}.xyz div{padding:3px 6px}.xyz b{font-size:12.5px}.side-foot{padding:8px}.coord{left:8px;bottom:8px}}
+/* a finger, or a glove */
+@media (any-pointer:coarse){.mini,.iconbtn{min-width:38px;min-height:38px}.g-b{min-height:48px}.g-q{width:40px;height:40px}.tabs button{min-height:44px}.btn,.seg button{min-height:38px}.side input,.side select,.np-row input,.np-row select,.modal input,.modal select,.pop input{min-height:38px}input[type=checkbox],input[type=range],input[type=color]{min-height:0!important}.acts button,.menu button,.ly,.fixl div{min-height:44px}.more summary{min-height:38px}.np-q button,.chipset button{height:38px}#npF{width:62px}#npN{width:52px}#npMeas{height:48px}.lysel{height:46px}td{padding:9px 8px}}
+</style><style id="printCss"></style>
 </head>
-<body>
+<body class="wait">
 <div class="lost" id="lost">Connection to AS4Field lost - is its console window still open?</div>
 <header class="top">
   <button class="iconbtn" id="sideBtn" title="Show / hide the panel"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></button>
   <div class="brand"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAE0AAABACAYAAABfl/puAAAVG0lEQVR4XuWcC5QcZZXH7/dVVderu2cynZkBSUgAozCJRgzkbWYmQGCFGFBr8iK8ZKPEVfEFCgs9zVsk4ur64KEYWBGmD0EUObjoZmaNgWCyKjFj8AUBQiDJPNLTj6ququ/bc7+q7pnJszuZGfacvef0IZn0dFfd+tV9/O8tAN4hSyaTFL+6ecWVaxesuOJ6/LNlWZI4HKsj+O+q11fBqp3zg5/x4Gf/Xy10Dpm9ZMX7LrrmC/z8T3y6//RzLk4A5wQACCS5cCis3nU6/fRbO2DpttPE30s/f4ctOLh3xrhRY95KKQFV12saGus+B4Tw5mRSghRh0MEluP+kHUDon6SJkzbABX+Jwy2E/V9w3Jg7DSlLp9P+LGv5fN0wl3iu6zPP47qhf2ba4mWNXe3tPuCtm04DACdsb+4moqoT6Xvqfg78T5GAuODWfqdszL+8qamJ48lGjfgtsiwDBw7M931NN2sTcfPzgjYACuk2Hyyg8Pgpf+a9PY/ShsQCumb8o4LC7naCDn2nnDamX1yibE7bqvMTifpnmecyIIQC55xIEviel9nbs+uMrevXvwWknYA1lUDaYnD57g/K9foLoNfIfu+e7/HvnLAGklyGFPgARFyEsbQxJS2kjJiGcTulFDgJT5gQwn3fV3WjJh5NfAVps4TD2nxIAoF179rKCs6vwHd8qXb8NeRTb90BKeLB6q3yWDqrZGPmNKQslUqxBcuutHQzOsN1iz4BGCwjCJG8osNUVb96+pKlk9MdFhOxqzu4G1jO/Tr4vgROnyvV1X2VXv36tXD/WS6s3qKMtePGymlEUNbUFFE1tR0j/CFOlHDGmKrrRl08dqOgrRtpI77ImD+asIHlsy+CYsrgDrh0fOJeetVry4Tj8FYdQxsTpzU3JwVlzdNnrdSjsTO8YpENo6xkIW26ZqyadfHSM9LpNhYUwZ1UxK4cvxeITID5BJjDSKL2YVi181xxq46h48bCaaSrBdikSc1aRNNu5MxHyg6XgARtiqapRqzmZiSyG2lLtfpY+LIXetbzbN9fIGLK4LmMUK5IDbVPQtvL04XjxqhrGHWnBcVqik2ee8rVRjR6mue6jGDGPJwRIruOzXRda5vzsWVnIm2WZVFIA4XuaUWe9+4BGgGghIDrMKLQqDSh8RlY/rcp4lYeA8eNttNIFwB779yPxFTduJ75R6SsbJxzrkRUqpvxW5E2EQ/bgAna/uT/Bx/oexVkjQL63i34RNfeJTXW/Qwu+J/6cgwcRRtVp5Uoa5ycuEY3oxOOSllohBDJLTpMN4wL5y5d+SGMh5bVRqEdJHjh5AK3/W+ApBMAxgELPDvjkWjsdDrl5PUwe5MO7ZhoRq/4HU2nUWyJmhYtqtM048u+5+JZVFxMc+BckmVuaLG7AIAK2rCYRdpe7nmID/TsAkWjwBkDQmUo9Hm0tm6+9MFT1wEBIrqJUbJR++BmzHqE8Ib6iZ/XTXO873lB9V+pcfQwVr98H/5Kd3c3+pxDe6cEXdOyvMj+HWQT26mgfBGO63FJotGiV+++NLhNN4xKKVL5SVRlSUHZjPMvOVHT9c/4bpERUtV3cUopKRaLbia7/wasbctfn2oJaHur7wGe7dsHsirasODfCQUvz8CQrocmbO5b8PcqprtSGxWnWR1TBSSx+rrrVMOoYb7PAEjlB8+5L0dUahfyj//uice2W1aHUEZCxwS0/bSphxXc74ESxc8N/w0kcPOcRsc1SXMSS0Rzn9ww4uLlyDstmaRpy2LTz18yWdOM1Z7j4G1ZzYFzQikt2raT6cvejqQ0NW0f3kGkOhkGer7H+R7P9g+AJEuDtKH5nBvkOgAsjAVtI2oj7jQLYw8hPFFffxO2RIyxIxWzB1tIWaFQeHjr0z/ZYVkdFLPn8DemGHQAhScn72ZO8UGIxIfQRiQoZhmN1p4FV11zUVnQHEEbWachZek0m/mRlU2qYazCBvyIhewhXIaUOXahkN/ffydSli5RxjlBBalcSmwPygre69/L8/uzIElSOSmI8MaBmuRGQZt478jZiDrNmjoVrzg3a42bI6qmYEtUVSBGylSMZfaDL/48/YrV0UGxmwicQDgqSGX9TEjiKFJOeJ3lnYcFbbwU24gEzgCjZnwmXPnJ88V7R7BTGDGnCYGxrc2fZa2YoevGx7EVwpaoiuuLQiS18/lMX1//15Cs9PbtvDShmrf08pYLVn9245yPrpgkaMOSpkRbpriW5zM2UDqENkSNADUpZl+AppGjbcScVjJTj6YUJSJhK1SFw/DO8mUlQh3b/u4ff5HeZaXTgrJQuKS6pt9VMy4xTzPN25E2ETtLtD066R9QcB4HtWaQNkw+AW3z4apdi0aSthFxWknGnieGJcaF2AJhK1Sx0zjnVJIkO5/v69+3/xuCsrY21tyclDEJzFt22RLdNGcN9PUUNd1YdvaSFR/A2CkoDGnz+9ld3M46QCU6JLZxkCWghvSVkaRtRJxWGpZoRvw2KRiWVEUZB2CSEiHFQv7bf3g2vbe5vR0dzltagMGMGYqhGilCRB8PETUixeNRIRsJR4h4BRR+ctIOyOd/CmqMlmMbXjg7w6gRbYXL3lwwUrQdt9NKMvY869LzdMNsxrqMYCCu0DjnTJJlWshn9+577e1vImVdqZTfnAwoW3Da1OV6LPY+V3QVJOI6DlN1bQnGTix4g5gXjPv8HLsL7JwPhA49Lw5KBGic/OtI0XbcTivHHCN6azAsqTrgcklWiGMXvrFt4y/6QsqgBYBNam7WVNO8WQiXPGyHOGeKqtKoIWgLDAcwmEnXTfgDKxSeAi2OtHlh1pXA2Y+0nQerds0fCdqOy2llyjDmRM1ZwbCkOspkpCyX27WrZ/d3sQ4TlIXy+MknnfoJwzxAuBQipcNUzVg875KVs8u0IWzYpGb4nWDn0cWD54YuF7RJN40EbcfltJAyydCNFFadFd6RQ41TWSaOk7/nb88+m2kJYhlgLEPh0jiMcClESkUhWswUThDHIVTbDgkeedcWZhd+ASrSxoOetJxJzUUjQdsxOw2baDEsWXr5Ct2IBjFn6EjuKIaxTFYUms/lXt2xbesDWHeFsUx8buPk8Ws0w5zoe65/YFdREilV3finudbyOYFIibHNCmjb738N3KLQlsqHgVlEUYHG6HHHtmN1mmiiJ8yeraumeZNIa6WYU7lxSiViF/J3vf3SSzmxigAAKCmdfc7FCU3Xv4jCJRzmQpRo0/WYcEKZNhz3PXLSRpbPdB5MW8alpnkeXPXGOccT247JaShj49WdfMoZV+imOcULMlvFnzVIWfavr216ZR2O6bpSKU+0TYRw84TEtbph1ofC5SElpcPSVhou56U7oaxIcdTgGCiGAlqMEk1pFdc2ALNqq/hEh5gYljQ1N0d1TbuBeZUNSw4wbMyJY9u37dzZZXd24nEEkhIKl6qufbYS4bJMmxHDAfRw2n7Y8BzL9m+CiElB1iWIRCkU3Q28t2cRr2+4GTYkZdh+bHsgVTutNCypn3DaNUY0NsHD+WM1lAH4SiRCC7nstn1/3PyYoKwr5ZeEy3hD4gZNN+OVCJcl2jTdXDTbWtVcjm2CNsJZjt8GJEK46/2G54oXemtrFvrfGf8ctLcDtKY8SA1RhKuwap1GOtvb/fddeOE4TS3HnMoV2dA4EFIo5G/p7u4uCsqSSWyb/NmLrXerqn4VSkqVCpdIG3YhUVMfThva5t5fw56eFn9t7QL/WzXPCLpENk2x2pc/tCD2/KwpIhYnq/NDVU7DmIPyTGLciZ/VTLORed5Bme1IJihTItTOZbdsfOzh9SFlXikJmLXjvqQZulGNpIS0eY6NtLXMbbusdTCT4jRmWtF7oKErOCYi6Ir/ufmsxF/O+UmkJtYlaZHbAYvxdquqC1+500IZe9rixY2qqn7ed4uHzWxHdhwntl1AKlgwYRo0j7k7UOgVg6gqDLsQ1CANwxBdQqkXDvZ3N8jALal229zp4/967o9VGtks6ZFlvM9lsqlebD5/5vsB0gw6wiXpCqxip4kNHkJ4fc0J12mGWePjsIRUPiwJY5lUyGb/+zePrXsGKSsNS7A+w2PdseeNB+x8bhf2ophhKzj+kCEiYZeg6XrLHOvShWXaOiwKqVYvtvnvZ8uq/ntJi6wAHyjPuD4uYFIjoiha9KuCtiqsMqeJE2xjMy6yTlY19ZPVlhjikuPYzfchXxCU8QMowwVl+e3nnsu5jnMf9qI4Pq/iPARtVNBmDtLWlmYYswZe2/NH5njbuMc8wPIjkK0kPuAx2VA/bv72rGlgifdW5I+K3lSSsePjam5QdcPkYiRX+S3EOfcVVcMe87lNHQ9vGEpZyULaSF/Pru8Xcrk+1NeGT5iObNjzosKiG0bznKWXnxPSRqGzWYK2Nwqenb8LZEDdqmQoNjFqRuSIoQe0pSuLbUd3GlLWZrEzMbNp+uXVZLby0RFCPM/lhUIhKeLzAbEsNLEO/4dnn93rOsX7UV8bMs+syALaZDBVdbBLaOkS2+KZV158wuu1dxBdxp40oJgL2rikq1b0t9NOr5S2ozpNyMpAeG1tbVLVdK3akVyJMjuff2pT+pHnSyrvobzQFdRNJLNv3785hfx+IiZMlcebgDabaeaQTNpmUWjppNAGRd9zvg4REYfDVQZBm09jEUUxar9SKW1HdFrpBGd+xGrSdH2pV7SrKmSFMkgIcYuOm81lBGVHthTDsmbrL5/cbduFh2SkraRUVGhBJpXB0LTB2NbahYGf7M+8+ajXW/gH0Q6ijVFdXR57/gNTKqHtqKThxk58XN3NKPxxBthB4/QXe6ejvoBDEWOZk88/vvmJx146EmUlwwkU0ra/t++bTqGQJxjdq6QNJ2HDaMOlQIxtrTttz7XvBvUA2hhnUkyNSFr0uiCTHjm2Hd5pYUnw/sXWJEVVl+L9L0UUVVYUqaKXrEiKpqqOXbD7BzLt4vPCBy+OaCjzdHTQ3z+zfqfj5B+SI8dAG4SZdChtGNs4kMyunY94vYVXD6QNsh6TNPXS+Mapp4m67QiZ9KhF5AwcbLx7equkSLEwnlVmhHFZikh2Lv/qpice2RJm28rqIZxpplL8zI+uOLkxkdguUWqEE8GjHm/ZMDPKMu3v7T134+Prfi0oX7OHQGuXF98yZ412Yu13eL9bKj/QPFKjyMW9mfv7P7Dxk1gQAykt3Qy3yg/i+Gww+FZoVkeHGD63rLz6uzV1dde4dsGrZvjMgftKRJVyAwNdv153XwuWOan2VHDR/rPRSJx4RrdkaBO542ErjDMFDhIBxn07u2/PNGf+tlfEhSYH14sVTcDxKu3Zs4c0NDRURkpo+DstLS3s4AWWo1tTGNsGcgNrNUO/UqJUDQfQFV3oUt2mGUbzh6wrsEv4L6s7pO38rpy/9bR7JN34FjihU9A9PvekWlU37PiXHAJrgFs0mHRVSloySYNyY2wN+8aSk4O9tDZ/4WWrfxCrqb2qatqColrKZzMbfvWj+xYOo62zyUwkGrYfmjYvn3tz91R74Z9fOxRthyONYEA+2MdjZuJ2DvfSSKa/725V1VZSSiNV0RYqIKputIYKyIYyba1dWXdr/B5J14fTxrgn1WimXhj3ZZvAvxyKtkOQJPaJOWpbxvjEFLdY9CV8knWUzWeMK5GINJDpfw23H0uJo0zbqn/+Yax23JVV0wbcj2Bsy2Y7f/Wj77cO0sYBOqeaifEN2yVdm8iLHoorQ2NbLvfG7qn2ud2vQztCNBjbDiSNJJPt5OmnL9Jj9eN/aUTjp/piqjPqPhOVGK5hKFTOz1xsTXvxZx2vQns7bYKwbuvruTuiaSslSpWqaAsVEFXTW+Z9bGVLKpXqDGhrIdDanfW2xO+V6ox7RWwLHgYvxbaolhh3rU3gC4K21OB9N6xOKw1po+9t/JwRjZ1aLOSLzPMYc93Rf3kucx2nqBmGEa2tvTV4oKybBI13B9369Podrm13yBG1+i4BcIovgx6NDs5Jw7ptv933A683/yZRxeJMSVmReNbnkqp+wtjQdIKo24aou0OdRvEZpvefd0mDZuhf9oOHvhSRjsfoRQhR3KLja4axYtbFg7sa6SCDkVwmd7fr2B5uS1YTLYbEtoXlWQL2pNglzH95wC8W14JOsRcY7El95ku1Wlypqb32QHW3/OVWR4cI/okTxt+s6cY4MdioQmQcIcMHygB7zmhN9I7yZwaLLvSFpx7dZtvOE7j5jZmxmu8s0WYOVXdLtL2950Gvzx5OGwcJsj6XVfVT5vPTGsMuQcQp4bRwi5Hh//JB043VxyL/jJSFEyZfN6OL8LHtwc0gYSSX23+HoK3KC1qeJRiHoO3Df8v4tn2voA1IuK4KhAva9Bo5Ev9c2JMKfw1bSTJqondE1IhSrfwzGkYJhahp4gNlEtZuofMoNv5Owf45CgjAebAZVKGhAiKj3mboYqVUzBJKtL3Re5+gLSLEz7LeJmjT1DVDaKO0pDzM/eiKVt0wL8KYUtUW4ygY7oTgBpJuRs9esPyylWJnpDkcvwGQfDZ3p1ssVvfYUJAYxYNqqqafN/OSlbNFkinFtotfHvDtwjdBH66AcC+gTVFrviho62wuB1TJqInfEyjMo+CFYzFcgWeMa3o0eeKMGQZuEuHKaDKZJM8/+ePfOXbhaSFXVRvbxGORERKNmTeWD6tMW9/3vd5SbCvXZSV1d42+afpJ+F4xEVqw7IrLzWjsg4KyKjZ/RtNwao+POupm9NQp75l+ban0CKVyks1nb8HC+1hiWzi5+vBsa/lMcdsjbWBRQZtX+HqQSUsPqmHdxhh2CZoWE7ME+u6ZF8R102yv9AHWMTaKky/dNK6fvvDCk7APRU0OM+nm9KNb7UL+KRQ5q45tAW3UMGKDtAUaGtn/178/6PfabwzT27DkGhDq7tXGb6ZOpxPfM+EWVdMneq6L0rRIDJiYRup1PIZP4mFS0g0zXj9xwlqR6QdFBJLLOaki3h3i+YFBre5wx14ykaFxTqrpF+FDuMNoa9ubdYuF20AbEtuwr/QYSJqiarHx36ayElnFfE9o+XgFGGPM8zzPLXruoOGfj/7C3yuZ63m+hxPlQcOPrzhiiuMIft93HLvIw3XQUibF2Lb5iYdfKmSzjxAq4QeLjIffgb8nzsH13KLrFvGFfx96AUN1lyuSckLwc9y7QtqSNPP3Fx5yewtbiC4eVAu7BHxmnnNCySn/CwVF5xW39sOnAAAAAElFTkSuQmCC" alt="AS4">AS4Field <small>__VERSION__</small></div>
+  <button class="proj none" id="projBtn" title="Project: everything that belongs to one excavation"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/></svg><span id="projName">No project</span></button>
   <div class="pill" id="pill"><span class="dot"></span><span id="pillText">not recording</span></div>
   <div class="file" id="fileTop"></div>
   <div class="spacer"></div>
-  <button class="iconbtn txt" id="helpBtn" title="Keyboard shortcuts (?)">?</button>
+  <button class="iconbtn txt" id="helpBtn" title="Help: buttons and keys (?)">?</button>
   <button class="iconbtn" id="themeBtn" title="Light / dark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
   <button class="iconbtn" id="quitBtn" title="Quit AS4Field"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3v9M6.3 6.3a8 8 0 1 0 11.4 0"/></svg></button>
 </header>
 
 <div class="layout" id="layout">
 <aside class="side" id="side">
-  <div class="tabs" id="tabs"><button data-tab="survey" class="on">Survey</button><button data-tab="station">Station</button><button data-tab="layers">Layers</button><button data-tab="data">Map &amp; data</button><button data-tab="export">Export</button></div>
+  <div class="tabs" id="tabs" role="tablist"><button role="tab" data-tab="survey" class="on">Survey</button><button role="tab" data-tab="station">Station</button><button role="tab" data-tab="layers">Layers</button><button role="tab" data-tab="data">Map &amp; data</button><button role="tab" data-tab="export">Export</button></div>
 
   <div class="side-scroll" data-pane="survey">
-    <section class="card">
+    <section class="card" data-g="file">
       <div class="card-h">Survey file</div>
       <div class="card-b">
-        <div id="dsInfo" class="hint"></div>
-        <div class="btns"><button class="btn" id="newBtn">New</button><button class="btn" id="openBtn">Open</button></div>
+        <div class="help">Every day can have its own file: <b>{date}</b> in the name becomes today's date. Corrections (point ID, code, discard) change the survey file itself; undo works until AS4Field is closed.</div>
+        <div id="dsInfo"></div>
+        <div class="btns"><button class="btn" id="newBtn">New…</button><button class="btn" id="openBtn">Open…</button></div>
         <div id="newForm" class="hidden" style="display:flex;flex-direction:column;gap:8px">
           <div class="row"><label class="f">Folder<input type="text" id="nfFolder"></label><button class="btn" id="nfBrowse">Browse</button></div>
-          <label class="f">Name <span class="muted" style="font-weight:400">- {date} = today</span><input type="text" id="nfName"></label>
+          <label class="f">Name<input type="text" id="nfName"></label>
           <div class="btns"><button class="btn" id="nfCancel">Cancel</button><button class="btn primary" id="nfCreate">Create</button></div>
         </div>
-        <div class="hint">Corrections (point ID, code, discard) change the survey file itself. Undo works as long as AS4Field is open.</div>
       </div>
     </section>
-    <section class="card">
-      <div class="card-h">Master file</div>
-      <div class="card-b">
-        <div id="masterInfo" class="hint"></div>
-        <div class="btns"><button class="btn" id="mfChoose">Choose</button><button class="btn" id="mfCreate">Create</button><button class="btn primary" id="mfSend">Transfer</button></div>
-        <div class="hint">One point list for the whole excavation. Every day keeps its own survey file; at the end of the day its measurements are copied into the master file. Transferred again after a correction, the day's block is replaced.</div>
-      </div>
-    </section>
-    <section class="card">
+    <section class="card" data-g="inst">
       <div class="card-h">Instrument</div>
       <div class="card-b">
+        <div class="help">Leica: data output to <b>Interface</b>, <b>GSI 16</b>, a mask with <b>coordinates</b> (and Hz, V, slope distance for a station set in AS4Field). Instruments that take commands (GeoCOM, GSI Online) also measure with the <b>Measure</b> button. <b>Replay</b> sends the measurements of a file as if they were measured now, to try everything without an instrument.</div>
+        <div class="hint" id="insLock">Stop recording to change the connection.</div>
         <fieldset id="fsRec" style="border:0;margin:0;padding:0;display:flex;flex-direction:column;gap:10px;min-width:0">
+        <label class="f" id="insRow">Saved instrument<select id="insSel"></select></label>
         <div class="seg" data-seg="source"><button data-v="serial">Bluetooth / cable</button><button data-v="tcp">Network</button><button data-v="replay">Replay</button></div>
-        <label class="f">Data format<select data-k="instrument_format"><option value="gsi">Leica GSI</option><option value="sdr33">Sokkia / Topcon SDR33</option><option value="nikon">Nikon RAW</option><option value="rw5">Carlson RW5</option><option value="text">Text (CSV / TXT)</option></select></label>
-        <div data-show="instrument_format=text"><label class="f">Column order<select data-k="text_order"><option value="PENZD">point, east, north, height, code</option><option value="PNEZD">point, north, east, height, code</option></select></label></div>
-        <div data-show="source=serial" style="display:flex;flex-direction:column;gap:10px">
+        <div data-show="source=serial" class="col">
           <div class="row"><label class="f">Port<select data-k="serial_port" id="portSel"></select></label>
             <button class="iconbtn" id="portRefresh" title="Look for ports again"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 4v5h-5"/></svg></button></div>
           <button class="btn" id="portFind">Find the instrument</button>
-          <label class="toggle" title="Some instruments (e.g. Leica TPS1200 with protocol RS232 GSI) wait for an answer after every line and stop with 'no response from external device' without it"><span>Answer every line (instrument waits for a reply)</span><input type="checkbox" data-k="gsi_ack"></label>
-          <label class="f">Baud rate (cable only)<select data-k="baud"><option>9600</option><option>19200</option><option>38400</option><option>57600</option><option>115200</option></select></label>
           <div class="alert warn hidden" id="noSerial"><div>pyserial is missing in the Python that runs AS4Field<span id="pyExe"></span>. Bluetooth and cable need it.</div>
             <div class="btns" style="margin-top:8px"><button class="btn" id="pyInstall">Install pyserial</button><button class="btn" id="pyCheck">Check again</button></div>
             <div class="hint" style="margin-top:6px">Or in a terminal: <span class="code" id="pyCmd">python -m pip install pyserial</span><button class="mini" id="pyCopy">Copy</button></div></div>
         </div>
         <div data-show="source=tcp" class="row"><label class="f">Address<input type="text" data-k="tcp_host"></label><label class="f" style="flex:.45">Port<input type="number" data-k="tcp_port"></label></div>
-        <div data-show="source=replay" style="display:flex;flex-direction:column;gap:8px">
+        <div data-show="source=replay" class="col">
           <div class="row"><label class="f">File<input type="text" data-k="replay_path"></label><button class="btn" data-browse="replay" data-key="replay_path">Browse</button></div>
-          <label class="f">Seconds between measurements<input type="number" step="0.1" min="0" data-k="replay_interval"></label>
-          <div class="hint">Sends the measurements of a job file as if they were measured now - to try everything without an instrument.</div>
+          <label class="unit"><span>Seconds between measurements</span><input type="number" step="0.1" min="0" data-k="replay_interval"></label>
         </div>
-        <div data-show="instrument_format=gsi" style="display:flex;flex-direction:column;gap:10px">
-        <label class="f">The instrument sends
-          <div class="seg" data-seg="output"><button data-v="coords">Coordinates</button><button data-v="polar">Angles + distance</button><button data-v="auto">Auto</button></div></label>
-        <div data-show="output=polar" style="display:flex;flex-direction:column;gap:8px">
-          <div class="hint">Points are computed from this station. A station the instrument sends (84-86) replaces it.</div>
-          <div class="row"><label class="f">Station E<input type="text" data-k="station_e"></label><label class="f">Station N<input type="text" data-k="station_n"></label></div>
-          <div class="row"><label class="f">Station H<input type="text" data-k="station_h"></label><label class="f">Instrument height<input type="text" data-k="station_hi"></label></div>
-        </div>
-        <label class="f">Code lines (41)<select data-k="code_blocks"><option value="before">belong to the next measurement</option><option value="after">belong to the previous measurement</option><option value="sticky">apply until the next code line</option><option value="auto">detect from the file</option><option value="none">ignore</option></select></label>
-        <button class="btn" id="codesFrom" type="button" title="Codes from the job exported from the instrument (GSI and the other formats), by point ID">Codes from an instrument file…</button>
-        <div class="hint">If the instrument keeps the codes only in its job: export the job (e.g. as GSI) and take the codes from it. Only measurements without a code get one; matched by point ID.</div>
-        </div>
-        <label class="toggle"><span>Station rows in the list</span><input type="checkbox" data-k="stations"></label>
+        <label class="f">Data format<select data-k="instrument_format"><option value="gsi">Leica GSI</option><option value="sdr33">Sokkia / Topcon SDR33</option><option value="nikon">Nikon RAW</option><option value="rw5">Carlson RW5</option><option value="text">Text (CSV / TXT)</option></select></label>
+        <label class="f" data-show="instrument_format=text">Column order<select data-k="text_order"><option value="PENZD">point, east, north, height, code</option><option value="PNEZD">point, north, east, height, code</option></select></label>
         </fieldset>
+        <details class="more" id="insMore"><summary>Baud rate, coordinates, codes</summary><div class="col">
+          <div data-show="source=serial" class="col">
+            <label class="unit"><span>Baud rate (cable)</span><select data-k="baud" data-lock><option>9600</option><option>19200</option><option>38400</option><option>57600</option><option>115200</option></select></label>
+            <label class="toggle" title="Some instruments (e.g. Leica TPS1200 with protocol RS232 GSI) wait for an answer after every line and stop with 'no response from external device' without it"><span>Answer every line</span><input type="checkbox" data-k="gsi_ack" data-lock></label>
+          </div>
+          <div data-show="instrument_format=gsi" class="col">
+          <label class="f">The instrument sends
+            <div class="seg" data-seg="output"><button data-v="coords">Coordinates</button><button data-v="polar">Angles + distance</button><button data-v="auto">Auto</button></div></label>
+          <div data-show="output=polar" class="col">
+            <div class="hint">Points are computed from this station. A station the instrument sends (84-86) replaces it.</div>
+            <div class="row"><label class="f">Station E<input type="text" data-k="station_e"></label><label class="f">Station N<input type="text" data-k="station_n"></label></div>
+            <div class="row"><label class="f">Station H<input type="text" data-k="station_h"></label><label class="f">Instrument height<input type="text" data-k="station_hi"></label></div>
+          </div>
+          <label class="f">Code lines (41)<select data-k="code_blocks"><option value="before">belong to the next measurement</option><option value="after">belong to the previous measurement</option><option value="sticky">apply until the next code line</option><option value="auto">detect from the file</option><option value="none">ignore</option></select></label>
+          <button class="btn" id="codesFrom" type="button" title="If the instrument keeps the codes only in its job: export the job (e.g. as GSI) and take the codes from it. Only measurements without a code get one, matched by point ID.">Codes from an instrument file…</button>
+          </div>
+          <label class="toggle"><span>Station rows in the list</span><input type="checkbox" data-k="stations"></label>
+          <label class="toggle" data-show="source=serial" title="Reflector height, and prism or no prism, every few seconds while recording - if the instrument takes commands (GeoCOM, GSI Online). Off: only before Measure and with each measurement."><span>Watch the reflector height</span><input type="checkbox" data-k="ask_target"></label>
+        </div></details>
+        <div class="btns"><button class="btn" id="insSave" data-lock title="Keep these settings on this computer, in the list Saved instrument">Save under a name…</button><button class="btn dots" id="insDots" title="More">⋯</button></div>
+      </div>
+    </section>
+    <section class="card" data-g="meas">
+      <div class="card-h">While measuring</div>
+      <div class="card-b">
+        <div class="help"><b>Sounds:</b> one high tone - taken; two low tones - look at it; one long low tone - failed, or connection lost.<br><b>Quick buttons</b> under Next point: the next free feature number, the next free letter for a line, shape types.<br><b>Key:</b> does the same as Measure; also for a Bluetooth button or a foot pedal that sends a key. Click the field and press the key; it measures only after <b>Use this key</b>.</div>
+        <label class="toggle"><span>Sounds <button class="mini" id="sndTest" type="button">Listen</button></span><input type="checkbox" data-k="sounds"></label>
+        <label class="toggle"><span>Quick buttons</span><input type="checkbox" data-k="quick"></label>
+        <label class="unit" data-show="quick=true"><span>Shape types on them</span><input type="text" data-k="quick_types" class="mono wide" placeholder="03 02 01 71"></label>
+        <div class="unit"><span>Key that measures</span><input type="text" id="measKey" class="mono wide" readonly placeholder="none - click here"><button class="mini" id="measKeyX" type="button" title="No key">✕</button></div>
+        <div class="alert info hidden" id="measKeyNew"><span></span><div class="btns" style="margin-top:8px"><button class="btn" id="measKeyNo">Discard</button><button class="btn primary" id="measKeyOk">Use this key</button></div></div>
+      </div>
+    </section>
+    <section class="card" data-g="warn">
+      <div class="card-h">Warnings</div>
+      <div class="card-b">
+        <div class="help">A point that looks wrong gets a warning, and nothing is changed. 0 switches a warning off. Heights are compared with the three nearest points within 3 m. Numbers of finds and samples are compared with this file, the other days in the project folder and the master file; lines and polygons are not checked, as a wall may be measured in many pieces.</div>
+        <label class="f">Numbers of finds and samples<select data-k="num_scope"><option value="all">used once in the whole excavation</option><option value="feature">used once per feature</option><option value="off">not checked</option></select></label>
+        <label class="unit"><span>Height differs by (m)</span><input type="number" min="0" step="0.1" data-k="warn_dh"></label>
+        <label class="unit"><span>Step within a line over (m)</span><input type="number" min="0" step="0.5" data-k="warn_dl"></label>
+        <label class="unit"><span>Outside the limit by (m)</span><input type="number" min="0" step="0.5" data-k="limit_buf"></label>
+        <div class="hint" id="limInfo"></div>
+        <div class="btns"><button class="btn" id="limDraw">Draw the limit</button><button class="btn" id="limDel">Remove</button></div>
+      </div>
+    </section>
+    <section class="card" data-g="master">
+      <div class="card-h">Master file</div>
+      <div class="card-b">
+        <div class="help">One point list for the whole excavation. Every day keeps its own survey file; at the end of the day its measurements are copied into the master file. Transferred again after a correction, the day's block is replaced.</div>
+        <div id="masterInfo"></div>
+        <button class="btn primary" id="mfSend">Transfer</button>
+        <div class="btns"><button class="btn" id="mfChoose">Choose…</button><button class="btn" id="mfCreate">Create…</button></div>
       </div>
     </section>
   </div>
 
-  <div class="side-scroll hidden" data-pane="layers">
-    <section class="card">
-      <div class="card-h">Layers<span class="spacer"></span><span class="badge" id="lyCount"></span></div>
+  <div class="side-scroll hidden" data-pane="station">
+    <section class="card" data-g="stcur">
+      <div class="card-h">Station in use</div>
       <div class="card-b">
-        <div class="row"><input type="text" id="lyFilter" placeholder="Filter, e.g. 1429 or VF" style="flex:1"><div class="seg" id="lySort" style="width:auto;flex:none"><button data-v="name">A-Z</button><button data-v="recent">Recent</button></div></div>
-        <div class="btns"><button class="btn" id="lyShowAll">Show all</button><button class="btn" id="lyHlOff">Clear highlight</button></div>
-        <div id="lySel" class="lysel"></div>
-        <div id="lyList" class="lylist"></div>
-        <div class="hint" id="lyInfo"></div>
+        <div class="help">Every point is computed from this station, also those released on the instrument (they need Hz, V and slope distance in the output mask; without them a point is not taken). Do not orient the instrument again while the station is in use.<br><b>Check:</b> measure a fixed point again. AS4Field takes the nearest one within 0.5 m and shows the difference (known minus measured).</div>
+        <div id="stCur" class="col"></div>
       </div>
     </section>
-    <section class="card">
+    <section class="card" data-g="stnew">
+      <div class="card-h">New station</div>
+      <div class="card-b">
+        <div class="help">For each known point: choose it, aim at it, <b>Measure</b>. Two points are enough, three or more show errors. If the instrument takes no commands from here, AS4Field waits for the measurement you release on it. The reflector height comes from the instrument; each reading shows the one it was measured with (hr).</div>
+        <button class="tgt" id="stTgt" title="Which reflector height counts, and where it comes from"></button>
+        <div class="hint">Known points, at least two:</div>
+        <div id="stPts" class="stpts"></div><datalist id="stKnown"></datalist>
+        <div class="chipset"><span id="stChips"></span><button id="stPick" title="Click a point in the plan">+ in the plan…</button><button id="stAdd" title="Its name or coordinates">+ typed in…</button></div>
+        <div id="stRes" class="col"></div>
+        <div class="row" id="stSetRow"><label class="f">Station name<input type="text" id="stName" maxlength="16" class="mono" placeholder="e.g. 2026_1"></label><button class="btn primary" id="stSet">Set station</button></div>
+        <details class="more"><summary>Instrument height, connection</summary><div class="col">
+          <label class="unit" title="Only when the instrument stands over a marked point whose height you want. Empty: the station height is the height of the instrument's axis, and the points come out the same."><span>Instrument height</span><input type="text" inputmode="decimal" id="stHi" class="mono" placeholder="optional"></label>
+          <label class="toggle" id="stPushRow" title="Position, orientation and reflector height go to the instrument too (GeoCOM). Its own coordinates and what it records itself then agree with AS4Field. Do not touch the instrument while the station is set."><span>Set it on the instrument too</span><input type="checkbox" id="stPush" checked></label>
+          <button class="btn" id="stTest" title="Asks the instrument for its angles, without measuring">Test connection</button>
+        </div></details>
+      </div>
+    </section>
+    <section class="card" data-g="fix">
+      <div class="card-h">Fixed points</div>
+      <div class="card-b">
+        <div class="help">The known points of the excavation. For stations and checks their coordinates count, not those of later measurements of the same point. Click one to go to it, change or remove it. <b>From a file:</b> name, east, north, height - or any instrument file.</div>
+        <div class="fixl" id="fixList"></div>
+        <div class="btns"><button class="btn" id="fixPick" title="Click a measured point or a corner in the plan">Pick in plan</button><button class="btn" id="fixAdd" title="Name and coordinates">Type in</button><button class="btn dots" id="fixMore" title="More">⋯</button></div>
+      </div>
+    </section>
+    <section class="card" data-g="stake">
+      <div class="card-h">Stake out</div>
+      <div class="card-b">
+        <div class="help">Click a point of the list or in the plan: the card says where to aim and how far the prism is off. Needs a station set in AS4Field. While staking out, nothing goes into the survey file.<br><b>Grid:</b> drag it into place, turn it around a point you click, or type its values. Later: click one of its points in the plan, then Move, turn.</div>
+        <div class="fixl" id="stkList"></div>
+        <div class="btns"><button class="btn" id="stkPick" title="Click a point or a corner in the plan">Pick in plan</button><button class="btn" id="stkGrid">Grid…</button><button class="btn dots" id="stkMore" title="More">⋯</button></div>
+      </div>
+    </section>
+  </div>
+
+  <div class="side-scroll lypane hidden" data-pane="layers">
+    <div class="row"><input type="text" id="lyFilter" placeholder="Filter, e.g. 1429 or VF"><div class="seg" id="lySort"><button data-v="name">A-Z</button><button data-v="recent">Recent</button></div></div>
+    <div id="lySel" class="lysel"></div>
+    <div id="lyList" class="lylist"></div>
+    <section class="card" data-g="lnames">
       <div class="card-h">Layer names</div>
       <div class="card-b">
+        <div class="help">In the plan, the list and the DXF. <b>Template</b> as in AS4CAD (AS4SETTINGS › Layerstructure): parts separated by the first of <b>_ - . / space | : ;</b> - <b>ID</b> (193), <b>IDstr</b> (0193), <b>Code</b>, <b>*text*</b> (fixed text) and <b>[column]</b>, a field of the feature sheet or a column of the database, e.g. [Dating].</div>
         <label class="f">Named by<select id="lnField">
           <option value="">As in the AS4CAD settings</option><option value="ID">ID (193)</option><option value="IDstring">IDstring (0193)</option>
           <option value="ID_code">ID_code (0193_VF)</option><option value="code_ID">code_ID (VF_0193)</option><option value="IDnumcode">IDnumcode (193_VF)</option>
           <option value="codeIDnum">codeIDnum (VF_193)</option><option value="Template">Template (free)</option></select></label>
-        <div id="lnTplBox"><label class="f">Template<input type="text" id="lnTpl" class="mono" placeholder="*202616*_ID_Code_*RZ*"></label>
-          <div class="hint">As in AS4CAD (AS4SETTINGS › Layerstructure › Template): parts separated by the first of <b>_ - . / space | : ;</b> - <b>ID</b> (193), <b>IDstr</b> (0193), <b>Code</b>, <b>*text*</b> (fixed text) and <b>[column]</b>, a column of the database (e.g. [Datierung]).</div>
-          <div class="row" id="lnColBox"><input type="text" id="lnColPick" list="dbColsList" placeholder="Add a column - type to filter" style="flex:1"><button class="btn" id="lnColAdd">Add</button></div></div>
+        <div id="lnTplBox" class="col"><label class="f">Template<input type="text" id="lnTpl" class="mono" placeholder="*202616*_ID_Code_*RZ*"></label>
+          <div class="row" id="lnColBox"><input type="text" id="lnColPick" list="dbColsList" placeholder="Add a column"><button class="btn" id="lnColAdd">Add</button></div></div>
         <datalist id="dbColsList"></datalist>
         <div class="hint" id="lnPreview"></div>
       </div>
     </section>
-    <section class="card">
-      <div class="card-h">Colours of lines and polygons</div>
+    <section class="card" data-g="lcol">
+      <div class="card-h">Colours</div>
       <div class="card-b">
-        <div class="hint">Click the colour square of a layer to choose its colour; right-click it to go back. A chosen colour wins over the colours from the database. Points keep their symbols. The colours go into the DXF (layer colours) and the GeoPackage (QGIS styles).</div>
-        <div id="dbColBox">
-          <label class="f">From the database: colour by<input type="text" id="dbColCol" list="dbColsList" placeholder="(not used) - type to filter"></label>
-          <div id="dbColFrom" class="row"><label class="f" style="flex:1">Take the colours from a column with colour values<input type="text" id="dbColSrc" list="dbRgbList" placeholder="e.g. a column with RGB codes"></label><button class="btn" id="dbColTake">Take</button></div>
+        <div class="help">Of lines and polygons. One layer: click its colour square in the list; right-click it to go back. A chosen colour wins over the colours from the database. Points keep their symbols. The colours go into the DXF (layer colours) and the GeoPackage (QGIS styles).</div>
+        <div id="dbColBox" class="col">
+          <label class="f">Colour by a column<input type="text" id="dbColCol" list="dbColsList" placeholder="(not used)"></label>
+          <div id="dbColFrom" class="row"><label class="f">Take the colours from the column<input type="text" id="dbColSrc" list="dbRgbList" placeholder="with colour values"></label><button class="btn" id="dbColTake">Take</button></div>
           <datalist id="dbRgbList"></datalist>
           <div id="dbColList" class="colmap"></div>
           <div class="btns" id="dbColBtns"><button class="btn" id="dbColAuto">Colours for all values</button><button class="btn" id="dbColClear">Remove</button></div>
@@ -9676,122 +11423,116 @@ tr.sel td{background:var(--accent-soft)!important}
         <div class="hint" id="dbColHint"></div>
       </div>
     </section>
-    <section class="card">
-      <div class="card-h">Point symbols</div>
+    <section class="card" data-g="lsym">
+      <div class="card-h">Symbols</div>
       <div class="card-b">
-        <div class="hint">Per symbol: drawn while the view is at most this wide (0 = always), and its size.</div>
-        <div id="symZoom" class="symz"></div>
-        <button class="btn" id="symZoomReset">Defaults</button>
+        <div class="help">AS4CAD draws the symbols and colours of AS4CAD, its defaults or those of a settings file (as4cad_settings.dat). Per symbol: drawn while the view is at most this wide (0 = always), and its size.</div>
+        <div class="seg" data-seg="sym_style"><button data-v="cad">AS4CAD</button><button data-v="field">Field</button></div>
+        <div data-show="sym_style=cad" class="col">
+          <div id="cadInfo" class="hint"></div>
+          <div class="btns"><button class="btn" id="cadChoose">Settings file…</button><button class="btn" id="cadReset">AS4CAD defaults</button></div>
+        </div>
+        <details class="more"><summary>Zoom and size per symbol</summary><div class="col"><div id="symZoom" class="symz"></div><button class="btn" id="symZoomReset">Defaults</button></div></details>
       </div>
     </section>
   </div>
 
   <div class="side-scroll hidden" data-pane="data">
-    <section class="card">
+    <section class="card" data-g="dat">
+      <div class="card-h">Plans and data</div>
+      <div class="card-b">
+        <div class="help"><b>Files:</b> DXF, Shapefile (also as ZIP), GeoPackage, GeoJSON, KML/KMZ, GPX, point lists and instrument data of earlier days. <b>From the web:</b> WFS, WMS or the address of a file, fetched only when you ask. Click a corner in the plan to read its coordinates.</div>
+        <div id="layerList" class="col"></div>
+        <div class="btns"><button class="btn" id="addData">Add file…</button><button class="btn" id="addWeb">From the web…</button></div>
+      </div>
+    </section>
+    <section class="card" data-g="crs">
       <div class="card-h">Coordinate system</div>
       <div class="card-b">
+        <div class="help">Needed for a map and for data in another system (KML, GPX). DXF and Shapefiles in the system of the survey need nothing.</div>
         <div id="crsInfo" class="hint"></div>
         <div class="row"><label class="f">EPSG code of the survey<input type="text" id="crsInput" placeholder="e.g. 31256, 32633, 25832"></label><button class="btn" id="crsSet">Set</button></div>
         <button class="btn" id="crsLocal">Local system (no map)</button>
-        <div class="hint">Needed for a map and for data in another system (KML, GPX). DXF and Shapefiles in the survey's system need nothing.</div>
       </div>
     </section>
-    <section class="card">
-      <div class="card-h">Map<span class="spacer"></span><label class="toggle" style="text-transform:none;letter-spacing:0"><input type="checkbox" data-k="map_on"></label></div>
+    <section class="card" data-g="map">
+      <div class="card-h">Online map</div>
       <div class="card-b">
-        <label class="f">Background<select id="mapSrc"></select></label>
+        <div class="help">Loaded from the internet while it is switched on. It needs the coordinate system of the survey. A WMS goes into Plans and data (From the web).</div>
+        <label class="toggle"><span>Show the map</span><input type="checkbox" data-k="map_on"></label>
+        <label class="f" data-show="map_on=true">Background<select id="mapSrc"></select></label>
         <div id="tileAdd" class="hidden"><label class="f">Name<input type="text" id="tileName" placeholder="e.g. City map"></label>
           <label class="f">Tile URL with {z} {x} {y} (any order)<input type="text" id="tileUrl" placeholder="https://.../{z}/{x}/{y}.png"></label>
           <div class="btns"><button class="btn" id="tileCancel">Cancel</button><button class="btn primary" id="tileOk">Add to the list</button></div></div>
-        <div class="hint">A WMS goes into Data (From the web).</div>
-        <label class="f">Opacity<input type="range" min="0.1" max="1" step="0.05" data-k="map_opacity"></label>
+        <label class="f" data-show="map_on=true">Opacity<input type="range" min="0.1" max="1" step="0.05" data-k="map_opacity"></label>
         <div class="hint" id="mapHint"></div>
       </div>
     </section>
-    <section class="card">
-      <div class="card-h">Data</div>
+    <section class="card" data-g="dbase">
+      <div class="card-h">Database</div>
       <div class="card-b">
-        <div class="btns"><button class="btn" id="addData">Add file</button><button class="btn" id="addWeb">From the web</button></div>
-        <div id="layerList"></div>
-        <div class="hint">Files: DXF, Shapefile (also as ZIP), GeoPackage, GeoJSON, KML/KMZ, GPX, point lists and instrument data of earlier days. From the web: WFS, WMS or the address of a file - fetched only when you ask. Tap a corner in the plan to read its coordinates.</div>
-      </div>
-    </section>
-    <section class="card">
-      <div class="card-h">Database<span class="spacer"></span><span class="badge" id="dbBadge"></span></div>
-      <div class="card-b">
-        <div class="hint">A table or database joined to the plan by the feature number: its columns show on hover, can go into layer names ([column]) and can colour lines and polygons. Read only - nothing is written into it. Online sources are read only when you press Load.</div>
-        <label class="f">Source<select id="dbProv"></select></label>
-        <div data-db="file"><div class="row"><label class="f" style="flex:1">File<input type="text" id="dbPath" placeholder="CSV, Excel, Calc, dBase, Access, Base, SQLite"></label><button class="btn" id="dbBrowse">…</button></div></div>
-        <div data-db="airtable"><label class="f">Base ID or link<input type="text" id="dbBase" placeholder="appXXXXXXXXXXXXXX or https://airtable.com/…"></label>
+        <div class="help">A table or database joined to the plan by the feature number: its columns show on hover and in the table Features under the plan, can go into layer names ([column]) and can colour lines and polygons. Read only, nothing is written into it. Online sources are read only when you press Load.</div>
+        <div class="hint" id="dbInfo"></div>
+        <details class="more" id="dbMore"><summary>Source</summary><div class="col">
+        <label class="f">Kind<select id="dbProv"></select></label>
+        <div data-db="file"><div class="row"><label class="f">File<input type="text" id="dbPath" placeholder="CSV, Excel, Calc, dBase, Access, Base, SQLite"></label><button class="btn" id="dbBrowse">Browse</button></div></div>
+        <div data-db="airtable" class="col"><label class="f">Base ID or link<input type="text" id="dbBase" placeholder="appXXXXXXXXXXXXXX or https://airtable.com/…"></label>
           <label class="f">Table ID or name<input type="text" id="dbTableId"></label><label class="f">View (optional)<input type="text" id="dbView"></label></div>
-        <div data-db="postgres mysql filemaker"><div class="row"><label class="f" style="flex:2">Server<input type="text" id="dbHost" placeholder="host or address"></label><label class="f" style="flex:1">Port<input type="text" id="dbPort"></label></div>
+        <div data-db="postgres mysql filemaker" class="col"><div class="row"><label class="f" style="flex:2">Server<input type="text" id="dbHost" placeholder="host or address"></label><label class="f" style="flex:1">Port<input type="text" id="dbPort"></label></div>
           <label class="f">Database<input type="text" id="dbName"></label><label class="f">User<input type="text" id="dbUser" autocomplete="off"></label></div>
         <div data-db="gsheets"><label class="f">Link of the sheet<input type="text" id="dbGs" placeholder="https://docs.google.com/spreadsheets/…"></label></div>
-        <div data-db="airtable postgres mysql filemaker"><label class="f"><span id="dbPwLabel">Password</span><input type="password" id="dbPw" autocomplete="new-password" placeholder="kept for this session"></label>
+        <div data-db="airtable postgres mysql filemaker" class="col"><label class="f"><span id="dbPwLabel">Password</span><input type="password" id="dbPw" autocomplete="new-password" placeholder="kept for this session"></label>
           <label class="toggle" id="dbRememberBox"><span>Remember (encrypted for your Windows account)</span><input type="checkbox" id="dbRemember"></label></div>
-        <div data-db="file postgres mysql filemaker"><div class="row"><label class="f" style="flex:1"><span id="dbTblLabel">Table / sheet</span><select id="dbTable"><option value="">(first)</option></select></label><button class="btn" id="dbTables">List</button></div></div>
-        <label class="f">Feature number in column<input type="text" id="dbKey" list="dbKeyList" placeholder="(after loading) - type to filter"></label>
+        <div data-db="file postgres mysql filemaker"><div class="row"><label class="f"><span id="dbTblLabel">Table / sheet</span><select id="dbTable"><option value="">(first)</option></select></label><button class="btn" id="dbTables">List</button></div></div>
+        <label class="f">Feature number in column<input type="text" id="dbKey" list="dbKeyList" placeholder="(after loading)"></label>
         <datalist id="dbKeyList"></datalist>
-        <div class="btns"><button class="btn primary" id="dbLoad">Load</button><button class="btn" id="dbClear">Disconnect</button></div>
-        <div class="hint" id="dbInfo"></div>
+        </div></details>
+        <div class="btns"><button class="btn" id="dbLoad">Load</button><button class="btn" id="dbClear">Disconnect</button></div>
       </div>
-    </section>
-    <section class="card">
-      <div class="card-h">Plan</div>
-      <div class="card-b">
-        <label class="f">Symbols and colours<div class="seg" data-seg="sym_style"><button data-v="cad">AS4CAD</button><button data-v="field">Field</button></div></label>
-        <div data-show="sym_style=cad" style="display:flex;flex-direction:column;gap:8px">
-          <div id="cadInfo" class="hint"></div>
-          <div class="btns"><button class="btn" id="cadChoose">Settings file</button><button class="btn" id="cadReset">AS4CAD defaults</button></div>
-        </div>
-        <label class="toggle"><span>Feature numbers (once per layer, as AS4CAD)</span><input type="checkbox" data-ui="flabels"></label>
-        <label class="toggle"><span>Names of lines and polygons (geom_ID)</span><input type="checkbox" data-ui="glabels"></label>
-        <label class="toggle"><span>Point labels</span><input type="checkbox" data-ui="labels"></label>
-        <div class="hint">Hover a line, polygon or point to see its attributes.</div>
-        <label class="toggle"><span>Vertices of lines and polygons</span><input type="checkbox" data-ui="vertices"></label>
-        <label class="toggle"><span>Coordinate grid</span><input type="checkbox" data-ui="grid"></label>
-        <label class="toggle"><span>Follow the last measurement</span><input type="checkbox" data-ui="follow"></label>
-      </div>
-    </section>
-  </div>
-
-  <div class="side-scroll hidden" data-pane="station">
-    <section class="card">
-      <div class="card-h">Free station</div>
-      <div class="card-b">
-        <div class="hint">For instruments whose own station programs only work with data output <b>internal</b>: leave it on internal, connect by Bluetooth or cable and start recording. AS4Field then asks the instrument for each measurement. Pick known points in the plan or type their coordinates, aim at each and press <b>Measure</b>.</div>
-        <div class="btns"><button class="btn" id="stTest" title="Asks the instrument for its angles, without measuring">Test connection</button></div>
-        <div class="row"><label class="f" title="Only when the instrument stands over a marked point whose height you want. Empty: the station height is the height of the instrument's axis, and the points come out the same.">Instrument height<input type="number" step="0.001" id="stHi" class="mono" placeholder="optional"></label><label class="f">Reflector height<input type="number" step="0.001" id="stHr" class="mono" title="Also used for the points measured from AS4Field"></label></div>
-        <div id="stPts" class="stpts"></div>
-        <div class="btns"><button class="btn" id="stAdd">+ Point</button><button class="btn" id="stPick" title="Click a point in the plan">Pick in plan</button></div>
-        <div id="stRes"></div>
-        <div class="row"><label class="f">Station name<input type="text" id="stName" maxlength="16" class="mono" placeholder="e.g. 2026_1"></label><button class="btn primary" id="stSet">Set station</button></div>
-        <label class="tg" id="stPushRow" style="display:flex;gap:6px;align-items:center;font-size:12px" title="Position, orientation and reflector height go to the instrument too (GeoCOM). Its own coordinates and what it records itself then agree with AS4Field. Do not touch the instrument while the station is set."><input type="checkbox" id="stPush" checked>Set it on the instrument too</label>
-      </div>
-    </section>
-    <section class="card">
-      <div class="card-h">Current station</div>
-      <div class="card-b" id="stCur"></div>
     </section>
   </div>
 
   <div class="side-scroll hidden" data-pane="export">
-    <section class="card">
-      <div class="card-h">For CAD</div>
+    <section class="card" data-g="day">
+      <div class="card-h">End of the day</div>
       <div class="card-b">
-        <div class="hint">The point list (NAME_as4.csv, as AS4RAW names it) is always up to date next to the survey file. In AS4CAD: <b>AS4IMPORT</b> and choose it.</div>
-        <div id="csvPath"></div>
-        <div class="btns"><button class="btn" data-export="csv">Save a copy as CSV…</button></div>
+        <div class="help">Check first: click a number to go to the point. <b>Finish the day</b> then does what is chosen: the day's points into the master file, files for GIS and CAD, a report as text, and a backup of the project folder as ZIP, read again after writing (photos and videos that lie in the folder are left out). A backup can be opened again: folder button at the top, Open a backup.</div>
+        <button class="btn" id="dayCheck">Check the measurements</button>
+        <div id="dayList" class="col"></div>
+        <details class="more" id="dayMore"><summary id="daySum"></summary><div class="col">
+          <label class="toggle" id="dayMaster"><span>Transfer into the master file</span><input type="checkbox" data-day="transfer"></label>
+          <label class="toggle"><span>GeoPackage</span><input type="checkbox" data-day="gpkg"></label>
+          <label class="toggle"><span>DXF</span><input type="checkbox" data-day="dxf"></label>
+          <label class="toggle"><span>Shapefiles</span><input type="checkbox" data-day="shp"></label>
+          <label class="toggle" id="dayCols" title="Columns of the feature sheet and the database, in GeoPackage and Shapefiles"><span>With the columns of the features</span><input type="checkbox" data-k="export_cols"></label>
+          <label class="toggle"><span>Report of the day</span><input type="checkbox" data-day="report"></label>
+          <label class="toggle" id="dayBkOn"><span>Backup of the project (ZIP)</span><input type="checkbox" data-day="backup"></label>
+          <div class="hint" id="dayNoProj">A backup needs a project (button with the folder at the top).</div>
+          <div id="dayBk" class="col">
+            <div class="row"><label class="f">Backup goes to<input type="text" data-k="backup_dir" placeholder="another disk, USB stick, network"></label><button class="btn" data-browse="folder" data-key="backup_dir">Browse</button></div>
+            <div class="hint" id="dayBkInfo"></div>
+          </div>
+        </div></details>
+        <button class="btn primary" id="dayGo">Finish the day</button>
+        <div id="dayRes" class="col"></div>
       </div>
     </section>
-    <section class="card">
-      <div class="card-h">For GIS</div>
+    <section class="card" data-g="save">
+      <div class="card-h">Save or print</div>
       <div class="card-b">
-        <div class="hint">The four layers of AS4 Synthesis with the same fields: <b>polygons</b> (with the postholes), <b>polylines</b>, <b>pointdata</b> and <b>vertices</b> - in 3D, with maxH/minH, maxHtemp/minHtemp and geom_ID.</div>
-        <div class="btns"><button class="btn" data-export="gpkg">GeoPackage</button><button class="btn" data-export="shp">Shapefiles</button><button class="btn" data-export="dxf">DXF</button><button class="btn" data-export="geojson">GeoJSON</button></div>
-        <div class="hint">DXF: the plan as AS4IMPORT draws it - its layer names, 3D polylines, the symbols as blocks and the labels; points entered by hand on the layer as4_manual. For the full AS4CAD drawing (attributes, Xdata) use the point list with AS4IMPORT.</div>
-        <div class="hint">Shapefiles: one set per layer (polygons, polylines, pointdata, vertices) in the folder NAME_shp, 3D (PointZ, PolyLineZ, PolygonZ), UTF-8. The .prj is fetched once from epsg.io.</div>
-        <button class="btn" id="openFolder">Open folder</button>
+        <div class="help"><b>Point list:</b> NAME_as4.csv, as AS4RAW writes it, is always up to date next to the survey file; in AS4CAD: AS4IMPORT. Here a copy is saved.<br><b>DXF:</b> the plan as AS4IMPORT draws it: layer names, 3D polylines, symbols as blocks, labels; points entered by hand on the layer as4_manual. For the full AS4CAD drawing with attributes use the point list.<br><b>GeoPackage, Shapefiles, GeoJSON:</b> polygons (with the postholes), polylines, pointdata and vertices as in AS4 Synthesis, in 3D. If the feature sheet is filled in or a database is loaded, you are asked whether these columns go along.<br><b>On paper:</b> print at 100 %, or save as PDF in the print window.</div>
+        <div class="acts">
+          <button data-export="csv"><b>Point list</b><span>CSV for AS4CAD, QGIS</span></button>
+          <button data-export="dxf"><b>DXF</b><span>plan with layers, symbols</span></button>
+          <button data-export="gpkg"><b>GeoPackage</b><span>for QGIS, with colours</span></button>
+          <button data-export="shp"><b>Shapefiles</b><span>four layers</span></button>
+          <button data-export="geojson"><b>GeoJSON</b><span>one file</span></button>
+          <button id="exPlan"><b>Plan on paper</b><span>to scale, A4 or A3</span></button>
+          <button id="exTags"><b>Find tags</b><span>to print</span></button>
+          <button data-table="finds" id="exFinds"><b>Finds and samples</b><span>CSV table</span></button>
+          <button data-table="features" id="exSheet"><b>Feature sheet</b><span>CSV table</span></button>
+        </div>
+        <button class="btn" id="openFolder">Open the folder</button>
       </div>
     </section>
   </div>
@@ -9803,44 +11544,46 @@ tr.sel td{background:var(--accent-soft)!important}
     <canvas id="plan"></canvas>
     <div class="last" id="last"></div>
     <div class="tools">
-      <button class="iconbtn" id="zIn" title="Zoom in"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></button>
-      <button class="iconbtn" id="zOut" title="Zoom out"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h14"/></svg></button>
-      <button class="iconbtn" id="zFit" title="Whole survey"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg></button>
-      <button class="iconbtn" id="zAll" title="Survey and all data"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 21V9"/></svg></button>
-      <div class="sep"></div>
-      <button class="iconbtn" id="followBtn" title="Follow the last measurement"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg></button>
-      <button class="iconbtn" id="tipBtn" title="Information when the mouse is over a line, polygon or point (I)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 5h16v11H9l-5 4z"/><path d="M12 8.5v.01M12 11v3"/></svg></button>
-      <button class="iconbtn" id="editBtn" title="Edit: move points (drag), add vertices by hand, correct lines and polygons (E)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg></button>
-      <button class="iconbtn" id="measBtn" title="Measure distances and areas (M)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17 17 3l4 4L7 21z"/><path d="M7 13l2 2M10 10l2 2M13 7l2 2"/></svg></button>
-      <button class="iconbtn" id="undoBtn" title="Undo the last correction"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg></button>
-      <button class="iconbtn txt" id="btn3d" title="3D view: heights of measurements and data">3D</button>
-      <button class="iconbtn" id="tableBtn" title="Measurements and messages"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M9 10v10"/></svg></button>
+      <div class="tgr">
+        <button class="iconbtn" id="zIn" title="Zoom in (+)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></button>
+        <button class="iconbtn" id="zOut" title="Zoom out (−)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></svg></button>
+        <button class="iconbtn" id="zFit" title="Whole survey (F)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg></button>
+      </div>
+      <div class="tgr">
+        <button class="iconbtn" id="editBtn" title="Edit: move points, put new points into lines (E)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg></button>
+        <button class="iconbtn" id="measBtn" title="Ruler: distances and areas (M)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17 17 3l4 4L7 21z"/><path d="M7 13l2 2M10 10l2 2M13 7l2 2"/></svg></button>
+        <button class="iconbtn" id="undoBtn" title="Undo the last correction (Ctrl+Z)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg></button>
+      </div>
+      <div class="tgr">
+        <button class="iconbtn txt" id="btn3d" title="3D view (3)">3D</button>
+        <button class="iconbtn" id="tableBtn" title="Table of the measurements, messages (T)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M9 10v10"/></svg></button>
+        <button class="iconbtn" id="viewBtn" title="What the plan shows (V)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.6"/><circle cx="8" cy="17" r="2.6"/></svg></button>
+      </div>
     </div>
+    <div class="pickbar hidden" id="pickBar"><span id="pickTxt"></span><button id="pickX">Cancel</button></div>
     <div class="tip hidden" id="tip"></div>
     <div class="measbox hidden" id="measBox"></div>
-    <div class="coord"><div class="chipbox scale" id="scale"><span id="scaleTxt"></span><i id="scaleBar"></i></div><div class="chipbox mono" id="cursor">-</div></div>
+    <div class="coord"><div class="chipbox scale" id="scale"><span id="scaleTxt"></span><i id="scaleBar"></i></div><div class="chipbox mono" id="cursor"></div></div>
     <div class="attr" id="attr"></div>
     <div class="leg3d hidden" id="leg3d">
-      <div style="font-weight:650">Heights</div>
-      <div class="ramp"></div><div class="rl"><span id="zLo"></span><span id="zHi"></span></div>
-      <div class="hint" style="margin-top:-4px">Colours from 2 % to 98 % of all heights; higher and lower points take the end colours.</div>
-      <div class="nz"><i></i><span>no height (Z missing or 0) - on the floor</span></div>
-      <div class="row"><label class="f" style="flex:1">Vertical exaggeration <b id="exTxt">1×</b><input type="range" id="exRange" min="1" max="20" step="1" value="1"></label></div>
-      <div class="seg" id="flySeg"><button data-v="orbit" class="on">Orbit</button><button data-v="fly">Fly (W A S D)</button></div>
-      <div class="hint" id="hint3d">Drag: turn · right-drag or Shift: move · wheel: zoom · W A S D: fly</div>
+      <div title="Colours from 2 % to 98 % of all heights; higher and lower points take the end colours. Pink: no height, drawn on the floor."><div class="ramp"></div><div class="rl"><span id="zLo"></span><span id="zHi"></span></div></div>
+      <label class="exr" title="Vertical exaggeration">Heights <b id="exTxt">1×</b><input type="range" id="exRange" min="1" max="20" step="1" value="1"></label>
+      <div class="seg" id="flySeg"><button data-v="orbit" class="on" title="Drag: turn · right button or Shift + drag: move · wheel: zoom">Orbit</button><button data-v="fly" title="W A S D: fly · Q / E: up and down · Shift: faster · drag: look around · wheel: speed">Fly</button></div>
     </div>
   </div>
   <div class="drawer" id="drawer">
-    <div class="drawer-h"><div class="seg" id="dtabs" style="width:auto"><button data-d="rows" class="on">Measurements</button><button data-d="log">Messages</button><button data-d="raw">Raw data</button><button data-d="db" id="dtabDb">Database</button></div>
-      <span class="muted" id="rowsInfo"></span><span class="spacer"></span><button class="mini hidden" id="dbColsBtn" title="Show, hide and order the columns">Columns</button><label class="toggle hidden" id="dbZoomBox" title="Zoom to the feature of the row"><span>Zoom to feature</span><input type="checkbox" id="dbZoom"></label><input type="text" id="search" placeholder="Search point ID or code"></div>
+    <div class="drawer-h"><div class="seg" id="dtabs" style="width:auto"><button data-d="rows" class="on">Measurements</button><button data-d="db" id="dtabDb">Features</button><button data-d="finds" id="dtabFinds">Finds</button><button data-d="log">Messages</button><button data-d="raw">Raw data</button></div>
+      <span class="muted" id="rowsInfo"></span><span class="spacer"></span><button class="mini hidden" id="fdFields" title="Fields that can be filled in">Fields…</button><button class="mini hidden" id="fdTags">Tags…</button><button class="mini hidden" id="dbColsBtn" title="What this table shows">Columns…</button><input type="text" id="search" placeholder="Search point ID or code"></div>
     <div class="scroll" id="dRows"><table class="mt"><colgroup><col style="width:6%"><col style="width:20%"><col style="width:16%"><col style="width:15%"><col style="width:15%"><col style="width:12%"><col style="width:16%"></colgroup><thead><tr><th>#</th><th>Point ID</th><th>Type</th><th class="num">X</th><th class="num">Y</th><th class="num">Z</th><th>Code</th></tr></thead><tbody id="rows"></tbody></table><div class="nothing" id="noRows">No measurements yet.</div></div>
     <div class="scroll hidden" id="dLog"><ul class="log" id="log"></ul></div>
-    <div class="scroll hidden" id="dDb" tabindex="0"><table class="dbt"><thead id="dbHead"></thead><tbody id="dbRows"></tbody></table><div class="nothing" id="noDb">No database loaded (Map &amp; data › Database).</div></div>
+    <div class="scroll hidden" id="dDb" tabindex="0"><table class="dbt"><thead id="dbHead"></thead><tbody id="dbRows"></tbody></table><div class="nothing" id="noDb">No features yet.</div></div>
+    <div class="scroll hidden" id="dFinds"><table class="dbt"><thead id="findHead"></thead><tbody id="findRows"></tbody></table><div class="nothing" id="noFinds">No finds (71) or samples (51) yet.</div></div>
     <div class="scroll hidden" id="dRaw"><ul class="log" id="raw" style="font-family:var(--mono);font-size:11.5px"></ul></div>
   </div>
 </div>
 </div>
 
+<div id="print"></div>
 <div class="toasts" id="toasts"></div>
 <div class="veil" id="veil"><div class="modal" id="modal"></div></div>
 <div class="bye" id="bye"><div><h2>AS4Field has ended.</h2><p class="muted">You can close this window.</p></div></div>
@@ -10074,13 +11817,13 @@ const $ = (id) => document.getElementById(id);
 const esc = (t) => String(t == null ? "" : t).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
 let S = null, PLAN = {v: 0, rows: [], items: [], info: []}, LAYERS = [], LDATA = {}, CRS = null;
 let V = {cx: 0, cy: 0, s: 20};
-let sel = null, pick = null, lastAt = 0, hover = null;
+let sel = null, pick = null, lastAt = 0, hover = null, pulseT = 0;
 const UI = {tips: true, labels: true, flabels: true, glabels: false, vertices: true, grid: true, follow: true, tab: "survey", drawer: true, dtab: "rows", side: true, lysort: "name", hidden: {}};
 
 async function api(path, body) {
   const get = body === undefined;
   const r = await fetch(path + (get ? (path.includes("?") ? "&" : "?") + "t=" + encodeURIComponent(TOKEN) : ""),
-    get ? {headers: {"X-AS4-Token": TOKEN}} : {method: "POST", headers: {"X-AS4-Token": TOKEN, "Content-Type": "application/json"}, body: JSON.stringify(body)});
+    get ? {headers: {"X-AS4-Token": TOKEN}} : {method: "POST", headers: {"X-AS4-Token": TOKEN, "Content-Type": "application/json"}, body: JSON.stringify(body)}).catch(() => { throw new Error("AS4Field does not answer - is its console window still open?"); });
   const j = await r.json();
   if (j.error) throw new Error(j.error);
   return j;
@@ -10098,12 +11841,134 @@ function setForm() {
   });
   document.querySelectorAll("[data-seg]").forEach(sg => sg.querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.v === String(s[sg.dataset.seg]))));
   document.querySelectorAll("[data-show]").forEach(el => { const [k, v] = el.dataset.show.split("="); el.style.display = String(s[k]) === v ? "" : "none"; });
-  document.querySelectorAll("[data-ui]").forEach(el => el.checked = !!UI[el.dataset.ui]);
-  applyTheme();
+  applyTheme(); renderGroups(); renderDay();
 }
+/* ======================= groups of the panel ======================= */
+const GRP = {}, CHEV = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg>';
+document.querySelectorAll(".card[data-g]").forEach(c => {
+  const h = c.querySelector(".card-h"), n = c.dataset.g; GRP[n] = c;
+  h.innerHTML = '<button class="g-b">' + CHEV + '<span class="g-t">' + h.innerHTML + '</span><span class="g-s"></span></button>' + (c.querySelector(".help") ? '<button class="g-q" title="What is this?">?</button>' : "");
+  h.firstChild.onclick = () => openGroup(n, !c.classList.contains("open"));
+  if (h.children[1]) h.children[1].onclick = () => c.classList.toggle("asked");
+});
+let instBusy = false;      // somebody is choosing the instrument: its group stays open until recording starts
+for (const e of ["pointerdown", "focusin"]) GRP.inst.querySelector(".card-b").addEventListener(e, () => { instBusy = true; });
+const FMT_NAMES = {gsi: "GSI", sdr33: "SDR33", nikon: "Nikon", rw5: "RW5", text: "text"};
+// name: [open as long as nobody touched it, what a closed one says, is that a warning]
+function groupState() {
+  const s = S.settings, d = S.dataset, m = d && d.master, st = s.rstation || {}, set = st.E != null, own = set && st.use !== false, ck = S.check, L = s.stake || [], f = layerSettings().field, db = DBST && DBST.loaded, col = (s.db_colors || {}).col;
+  const ready = s.source === "serial" ? s.serial_port && S.pyserial : s.source === "tcp" ? s.tcp_host : s.replay_path;
+  const on = [s.num_scope !== "off", s.warn_dh > 0, s.warn_dl > 0].filter(Boolean).length, n = STN.pts.filter(p => p.sd).length;
+  return {
+    file: [true, d ? d.name : "none"],
+    inst: [!ready || instBusy, !ready ? s.source === "serial" && !S.pyserial ? "pyserial is missing" : "not chosen" : s.instrument || (s.source === "serial" ? s.serial_port + " · " + FMT_NAMES[s.instrument_format] : s.source === "tcp" ? s.tcp_host : "replay"), !ready],
+    meas: [false, [s.sounds && "sounds", s.quick && "buttons", s.meas_key && keyName(s.meas_key)].filter(Boolean).join(" · ") || "off"],
+    warn: [false, on === 3 ? "on" : on ? "partly on" : "off"],
+    master: [false, !m ? s.master ? baseName(s.master) : "none" : MSTATE[m.state] || m.name, m && m.state === "changed"],
+    stcur: [set, own ? st.name + (ck ? ck.ok ? " ✓" : " ✗" : "") : "the instrument's own", own && ck && !ck.ok],
+    stnew: [!set, n ? n + " measured" : ""],
+    fix: [false, (s.fixed || []).length || "none"],
+    stake: [false, L.length ? L.filter(p => p.note).length + " / " + L.length : ""],
+    lnames: [false, f], lcol: [false, col ? "by " + col : ""], lsym: [false, s.sym_style === "cad" ? "AS4CAD" : "Field"],
+    dat: [true, LAYERS.length ? LAYERS.filter(l => l.on).length + " / " + LAYERS.length + " on" : "none"],
+    crs: [false, s.crs || "local"], map: [false, !s.map_on ? "off" : CRS ? SRC_NAMES[s.map_src] || mapSource().attr : "needs a coordinate system", s.map_on && !CRS],
+    dbase: [false, db ? db.matched + " / " + db.keys + " features" : DBST && DBST.error ? "not loaded" : "none", DBST && DBST.error],
+    day: [true, ""], save: [true, ""],
+  };
+}
+function renderGroups() {
+  if (!S) return;
+  const G = groupState(), U = UI.groups || {};
+  for (const n in GRP) {
+    const [def, txt, bad] = G[n], on = U[n] == null ? !!def : U[n], b = GRP[n].querySelector(".g-b"), t = b.lastChild;
+    GRP[n].classList.toggle("open", on); b.setAttribute("aria-expanded", on); t.textContent = txt; t.classList.toggle("warn", !!bad);
+  }
+}
+function openGroup(n, on = true) { UI.groups = Object.assign({}, UI.groups, {[n]: on}); saveView(); renderGroups(); if (on) GRP[n].scrollIntoView({block: "nearest"}); }
+function goTo(tab, group) { if (!UI.side) { UI.side = true; renderTools(); } setTab(tab); if (group) openGroup(group); saveView(); }
+/* ---- what is needed rarely: a menu behind ⋯ ---- */
+let menuEl = null;
+function closeMenu() { if (menuEl) menuEl.remove(); menuEl = null; }
+function openMenu(btn, items) {     // [text, function, {a: name, off, danger}]
+  const same = menuEl && menuEl.btn === btn; closeMenu(); if (same) return;
+  const d = menuEl = document.createElement("div"); d.className = "menu"; d.btn = btn; d.setAttribute("role", "menu");
+  for (const [t, f, o = {}] of items.filter(Boolean)) {
+    const b = document.createElement("button"); b.textContent = t; b.setAttribute("role", "menuitem"); b.disabled = !!o.off; b.className = o.danger ? "danger" : ""; if (o.a) b.dataset.a = o.a;
+    b.onclick = () => { closeMenu(); f(); }; d.appendChild(b);
+  }
+  document.body.appendChild(d);
+  const q = btn.getBoundingClientRect();
+  d.style.left = Math.max(8, Math.min(q.right - d.offsetWidth, innerWidth - d.offsetWidth - 8)) + "px";
+  d.style.top = Math.max(8, q.bottom + 4 + d.offsetHeight > innerHeight - 4 ? q.top - 4 - d.offsetHeight : q.bottom + 4) + "px";
+  const first = d.querySelector("button:not(:disabled)"); if (first) first.focus({preventScroll: true});
+  d.onkeydown = e => {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return; e.preventDefault(); e.stopPropagation();
+    const L = [...d.querySelectorAll("button:not(:disabled)")], i = L.indexOf(document.activeElement); L[(i + (e.key === "ArrowDown" ? 1 : L.length - 1)) % L.length].focus();
+  };
+}
+document.addEventListener("pointerdown", e => { if (menuEl && !menuEl.contains(e.target) && !menuEl.btn.contains(e.target)) closeMenu(); }, true);
+/* ======================= project ======================= */
+const baseName = p => String(p || "").split(/[\\/]/).pop(), folderOf = p => String(p || "").replace(/[\\/][^\\/]*$/, "");
+const projTitle = p => baseName(p).replace(/\.as4project$/i, "");
+function renderProject() {
+  const p = S.settings.project;
+  $("projName").textContent = p ? projTitle(p) : "No project"; $("projBtn").classList.toggle("none", !p); $("projBtn").disabled = S.running;
+  $("projBtn").title = S.running ? "Stop recording to change the project" : p ? "Project " + p : "Project: everything that belongs to one excavation";
+}
+async function projDo(act, body) {
+  try { const j = await api("/api/project/" + act, body || {}); if (!j.cancelled) closeModal(); } catch (e) { toast(e.message, true); }
+}
+$("projBtn").onclick = () => {
+  const p = S.settings.project, old = (S.settings.projects || []).filter(x => x !== p);
+  modal("<h3>" + (p ? "Project " + esc(projTitle(p)) : "Projects") + "</h3>" +
+    (p ? '<div class="path" title="' + esc(p) + '"><b>' + esc(folderOf(p)) + "</b></div>" : "") +
+    '<div class="hint">One project per excavation. It keeps the coordinate system, plans and data, layer names and colours, database, fixed points and the master file. The whole folder can be moved or copied; instruments and passwords stay on this computer.</div>' +
+    (old.length ? '<div class="plist">' + old.map((x, i) => '<button data-i="' + i + '"><b>' + esc(projTitle(x)) + "</b><small>" + esc(folderOf(x)) + "</small></button>").join("") + "</div>" : "") +
+    '<div class="btns">' + (p ? '<button class="btn" id="pjClose">Close project</button>' : "") + '<button class="btn" id="pjOpen">Open…</button><button class="btn primary" id="pjNew">New project…</button></div><button class="mini" id="pjZip" style="align-self:flex-start">Open a backup (ZIP)…</button>');
+  $("pjZip").onclick = projRestore;
+  $("modal").querySelectorAll(".plist button").forEach(b => b.onclick = () => projDo("open", {path: old[+b.dataset.i]}));
+  if (p) $("pjClose").onclick = () => projDo("close");
+  $("pjOpen").onclick = () => projDo("open");
+  $("pjNew").onclick = projNew;
+};
+function projNew() {
+  modal('<h3>New project</h3><label class="f">Name<input type="text" id="pjName" placeholder="e.g. 202616_Main square"></label>' +
+    '<div class="row"><label class="f">Folder of the excavation<input type="text" id="pjFolder"></label><button class="btn" id="pjBrowse">Browse</button></div>' +
+    '<label class="f">Start with<select id="pjEmpty"><option value="">the settings as they are now</option><option value="1">empty settings</option></select></label>' +
+    '<div class="hint">The project file and new survey files go into this folder.</div><div class="btns"><button class="btn" id="mCancel">Cancel</button><button class="btn primary" id="mOk">Create</button></div>');
+  $("pjFolder").value = S.dataset ? S.dataset.folder : S.settings.out_dir; $("pjName").focus();
+  $("pjBrowse").onclick = async () => { try { const j = await api("/api/browse", {kind: "folder", start: $("pjFolder").value}); if (j.path) $("pjFolder").value = j.path; } catch (e) { toast(e.message, true); } };
+  $("mCancel").onclick = closeModal;
+  $("mOk").onclick = () => projDo("new", {name: $("pjName").value, folder: $("pjFolder").value, empty: !!$("pjEmpty").value});
+}
+/* ======================= saved instruments ======================= */
+function renderInstruments() {
+  const s = S.settings, names = Object.keys(s.instruments || {}).sort((a, b) => a.localeCompare(b));
+  $("insSel").innerHTML = '<option value="">(none)</option>' + names.map(n => '<option value="' + esc(n) + '">' + esc(n) + "</option>").join("");
+  $("insSel").value = s.instrument || ""; $("insRow").style.display = names.length ? "" : "none"; $("insLock").classList.toggle("hidden", !S.running);
+}
+$("insSel").onchange = async e => { try { await api("/api/instrument/use", {name: e.target.value}); } catch (er) { toast(er.message, true); renderInstruments(); } };
+$("insSave").onclick = () => {
+  modal('<h3>Save instrument</h3><label class="f">Name<input type="text" id="insName" maxlength="60" placeholder="e.g. TS02 Bluetooth"></label><div class="hint">Connection, data format, output and code lines are kept under this name, later changes too. You choose it again at the top of this group: <b>Saved instrument</b>.</div>' +
+    '<div class="hint">Kept on this computer only, in</div>' + fileHtml(S.settings_path, '<button class="mini" id="insFolder" title="Open the folder">Folder</button>', true) + '<div class="hint">For another computer: ⋯ › Copy to a file.</div>' +
+    '<div class="btns"><button class="btn" id="mCancel">Cancel</button><button class="btn primary" id="mOk">Save</button></div>');
+  const inp = $("insName"), hint = () => { $("mOk").textContent = (S.settings.instruments || {})[inp.value.trim()] ? "Replace" : "Save"; };
+  inp.value = S.settings.instrument || ""; inp.focus(); inp.oninput = hint; hint(); inp.onkeydown = e => { if (e.key === "Enter") $("mOk").click(); };
+  $("mCancel").onclick = closeModal; $("insFolder").onclick = () => openFolder("settings");
+  $("mOk").onclick = async () => { const n = inp.value.trim(); try { await api("/api/instrument/save", {name: n}); closeModal(); toast(n + " is in the list Saved instrument"); GRP.inst.scrollIntoView({block: "nearest"}); } catch (e) { toast(e.message, true); } };
+};
+async function insFile(write) {
+  try { const j = await api("/api/instrument/file", {write}); if (!j.cancelled) toast(write ? "Saved: " + j.path : j.name + " taken from the file" + (S.settings.source === "serial" ? " - check the port" : "")); } catch (e) { toast(e.message, true); }
+}
+$("insDots").onclick = e => {
+  const n = S.settings.instrument;
+  openMenu(e.currentTarget, [["Copy to a file…", () => insFile(true), {a: "out", off: !n}], ["Take from a file…", () => insFile(false), {a: "in", off: S.running}], ["Show where they are kept", () => openFolder("settings"), {a: "dir"}],
+    ["Remove " + (n || "from the list"), async () => { try { await api("/api/instrument/remove", {name: n}); } catch (er) { toast(er.message, true); } }, {a: "del", danger: true, off: !n || S.running}]]);
+};
+
 let saveT = null, pending = {};
 function saveSetting(k, v) {
-  pending[k] = v; S.settings[k] = v; setForm(); renderMapHint(); draw();
+  pending[k] = v; S.settings[k] = v; setForm(); renderMapHint(); draw(); if (!PLAN.rows.length) renderLast();
   clearTimeout(saveT);
   saveT = setTimeout(async () => { const b = pending; pending = {}; try { await api("/api/settings", b); } catch (e) { toast(e.message, true); } }, 300);
 }
@@ -10115,7 +11980,6 @@ document.querySelectorAll("[data-k]").forEach(el => {
   });
 });
 document.querySelectorAll("[data-seg]").forEach(sg => sg.addEventListener("click", e => { const b = e.target.closest("button"); if (b && !b.disabled) saveSetting(sg.dataset.seg, b.dataset.v); }));
-document.querySelectorAll("[data-ui]").forEach(el => el.addEventListener("change", () => { UI[el.dataset.ui] = el.checked; saveView(); renderTools(); draw(); }));
 document.querySelectorAll("[data-browse]").forEach(b => b.addEventListener("click", async () => {
   try { const j = await api("/api/browse", {kind: b.dataset.browse, start: S.settings[b.dataset.key]}); if (j.path) saveSetting(b.dataset.key, j.path); } catch (e) { toast(e.message, true); }
 }));
@@ -10137,7 +12001,7 @@ $("portFind").onclick = async () => {
   modal('<h3>Finding the instrument</h3><div class="hint" id="fPhase">Every port is asked for the current point number (GSI Online, nothing is measured). If no instrument answers, AS4Field listens on all ports for a measurement.</div>' +
     '<div class="finderlog mono" id="fLog"></div><div class="btns"><button class="btn" id="mCancel">Stop</button></div>');
   $("mCancel").onclick = async () => { try { await api("/api/ports/find/stop", {}); } catch (e) {} closeModal(); };
-  try { await api("/api/ports/find", {}); } catch (e) { $("fPhase").innerHTML = '<div class="alert warn">' + esc(e.message) + "</div>"; }
+  try { await api("/api/ports/find", {}); } catch (e) { if ($("fPhase")) $("fPhase").innerHTML = '<div class="alert warn">' + esc(e.message) + "</div>"; else toast(e.message, true); }
 };
 function finderEvent(d) {
   const ph = $("fPhase"), lg = $("fLog");
@@ -10156,11 +12020,11 @@ function finderEvent(d) {
 function anglesAlert(d) {
   if (d.kind === "station") { modal("<h3>Measurement not taken</h3><div class=\"hint\">" + esc(d.msg) + '</div><div class="btns"><button class="btn primary" id="mOk">OK</button></div>'); $("mOk").onclick = closeModal; return; }
   if (d.kind === "zero") { modal("<h3>Coordinates 0 / 0 / 0</h3><div class=\"hint\">" + esc(d.msg) + '</div><div class="btns"><button class="btn primary" id="mOk">OK</button></div>'); $("mOk").onclick = closeModal; return; }
-  modal("<h3>No coordinates from the instrument</h3><div class=\"hint\">" + esc(d.msg) + "</div>" +
-    '<div class="hint"><b>Better:</b> on the instrument, choose a GSI mask with coordinates (E, N, H - words 81, 82, 83); the instrument then computes them from its own station.<br><b>Or:</b> switch to "Angles + distance" and type the station coordinates and the instrument height here.</div>' +
-    '<div class="btns"><button class="btn" id="mCancel">OK, I will change the mask</button><button class="btn primary" id="mOk">Angles + distance</button></div>');
+  modal('<h3>No coordinates from the instrument</h3><div class="hint">It sends angles and distance (words 21, 22, 31) only, so nothing can be drawn.</div>' +
+    '<div class="hint"><b>Better:</b> on the instrument, choose a GSI mask with coordinates (words 81, 82, 83).<br><b>Or:</b> type its station here; AS4Field then computes the points.</div>' +
+    '<div class="btns"><button class="btn" id="mCancel">Change the mask</button><button class="btn primary" id="mOk">Type the station…</button></div>');
   $("mCancel").onclick = closeModal;
-  $("mOk").onclick = () => { closeModal(); saveSetting("output", "polar"); setTab("survey"); if (!UI.side) $("sideBtn").click(); setTimeout(() => { const el = document.querySelector('[data-k="station_e"]'); if (el) { el.scrollIntoView({block: "center"}); el.focus(); } }, 120); };
+  $("mOk").onclick = () => { closeModal(); saveSetting("output", "polar"); goTo("survey", "inst"); $("insMore").open = true; setTimeout(() => { const el = document.querySelector('[data-k="station_e"]'); if (el) { el.scrollIntoView({block: "center"}); el.focus(); } }, 120); };
 }
 $("pyCopy").onclick = () => copy($("pyCmd").textContent);
 $("pyCheck").onclick = async () => { await ports(); S = await api("/api/state"); applyState(); if (S.pyserial) toast("pyserial found"); else toast("pyserial is still missing in " + S.python, true); };
@@ -10180,11 +12044,11 @@ $("themeBtn").addEventListener("click", () => saveSetting("theme", document.docu
 /* ======================= tabs, drawer, side ======================= */
 function setTab(t) {
   UI.tab = t;
-  document.querySelectorAll("#tabs button").forEach(b => b.classList.toggle("on", b.dataset.tab === t));
+  document.querySelectorAll("#tabs button").forEach(b => { b.classList.toggle("on", b.dataset.tab === t); b.setAttribute("aria-selected", b.dataset.tab === t); });
   document.querySelectorAll("[data-pane]").forEach(p => p.classList.toggle("hidden", p.dataset.pane !== t));
-  $("sideFoot").classList.toggle("hidden", t !== "survey");
+  $("sideFoot").classList.toggle("hidden", t !== "survey" && t !== "station");
   if (t === "layers") renderLayerPanel();
-  if (t === "station") renderStation();
+  if (t === "station") renderStation(); else if (STN.pick >= 0) stPick(-1);
   draw();
 }
 document.querySelectorAll("#tabs button").forEach(b => b.addEventListener("click", () => { setTab(b.dataset.tab); saveView(); }));
@@ -10192,45 +12056,58 @@ function setDTab(t) {
   UI.dtab = t;
   document.querySelectorAll("#dtabs button").forEach(b => b.classList.toggle("on", b.dataset.d === t));
   $("dRows").classList.toggle("hidden", t !== "rows"); $("dLog").classList.toggle("hidden", t !== "log"); $("dRaw").classList.toggle("hidden", t !== "raw");
-  $("dDb").classList.toggle("hidden", t !== "db"); $("dbZoomBox").classList.toggle("hidden", t !== "db");
-  $("search").classList.toggle("hidden", t !== "rows" && t !== "db");
-  $("search").placeholder = t === "db" ? "Search the database" : "Search point ID or code";
+  $("dDb").classList.toggle("hidden", t !== "db"); $("dbColsBtn").classList.toggle("hidden", t !== "db");
+  $("dFinds").classList.toggle("hidden", t !== "finds"); $("fdFields").classList.toggle("hidden", t !== "finds"); $("fdTags").classList.toggle("hidden", t !== "finds");
+  $("search").classList.toggle("hidden", t === "log" || t === "raw");
+  $("search").placeholder = t === "db" ? "Search features" : t === "finds" ? "Search finds and samples" : "Search point ID or code";
+  if (t === "finds") loadFinds();
   if (t === "db") renderDbTable();
+  if (t === "rows" && rowsOld) renderRows();
+  drawerInfo();
+}
+function drawerInfo() {     // beside the tabs: how many, and where the entries are written
+  const t = UI.dtab, n = PLAN.rows.length, i = $("rowsInfo"), file = SH.path && (Object.keys(SH.features).length || Object.keys(SH.find_used).length) ? " · entries in " + baseName(SH.path) : "";
+  i.textContent = t === "rows" ? (n ? n + " points · " + ((PLAN.counts && PLAN.counts.geom) || 0) + " lines & polygons" : "") : t === "db" ? (FT.info || "") + file : t === "finds" ? FND.rows.length + " finds and samples" + file : "";
+  i.title = file && (t === "db" || t === "finds") ? SH.path : "";
 }
 document.querySelectorAll("#dtabs button").forEach(b => b.addEventListener("click", () => { setDTab(b.dataset.d); saveView(); }));
+function renderDTabs() {     // features, finds: only when there are any
+  const f = !!S.settings.project || PLAN.items.some(i => i.k === "pt" && (i.t === "find" || i.t === "sample")), d = !!(DBD.all || []).length || Object.keys(PLAN.elev || {}).length > 0;
+  ["dtabFinds", "exTags", "exFinds"].forEach(i => $(i).classList.toggle("hidden", !f)); $("dtabDb").classList.toggle("hidden", !d); $("exSheet").classList.toggle("hidden", !Object.keys(SH.features).length);
+  if (UI.dtab === "finds" && !f && PLAN.v || UI.dtab === "db" && !d && DBST) setDTab("rows");
+}
 function renderTools() {
   $("drawer").classList.toggle("hidden", !UI.drawer); $("tableBtn").classList.toggle("on", UI.drawer);
-  $("followBtn").classList.toggle("on", UI.follow); $("tipBtn").classList.toggle("on", UI.tips !== false);
   $("layout").classList.toggle("noside", !UI.side);
   $("undoBtn").disabled = !(PLAN.undo > 0);
   setTimeout(resize, 0);
 }
-$("tableBtn").addEventListener("click", () => { UI.drawer = !UI.drawer; renderTools(); saveView(); });
-$("followBtn").addEventListener("click", () => { UI.follow = !UI.follow; setForm(); renderTools(); saveView(); });
+$("tableBtn").addEventListener("click", () => { UI.drawer = !UI.drawer; renderTools(); if (UI.drawer && rowsOld) renderRows(); saveView(); });
 $("sideBtn").addEventListener("click", () => { UI.side = !UI.side; renderTools(); saveView(); });
 
 /* ======================= status, file ======================= */
+const ST_TXT = {listening: "Recording", connecting: "Connecting…", reconnecting: "Connection lost - trying again", finished: "Replay finished"};
+const fileHtml = (p, act, whole) => '<div class="path" title="' + esc(p) + '"><b>' + esc(whole ? p : baseName(p)) + "</b>" + (act || "") + "</div>";
 function renderStatus() {
   const st = S.running ? S.state : (S.state === "error" ? "error" : "off");
   $("pill").className = "pill st-" + st;
-  $("pillText").textContent = S.running ? S.state_msg : (S.state === "error" ? S.state_msg : "not recording");
+  $("pillText").textContent = st === "off" ? "not recording" : ST_TXT[st] || S.state_msg; $("pill").title = st === "off" ? "" : S.state_msg;
   const b = $("runBtn"); b.textContent = S.running ? "Stop recording" : "Start recording"; b.className = "btn big " + (S.running ? "stop" : "primary");
-  $("fsRec").disabled = S.running;
-  document.querySelectorAll('[data-seg="source"] button,[data-seg="output"] button').forEach(x => x.disabled = S.running);
+  $("fsRec").disabled = S.running; renderProject(); renderInstruments(); renderMeasuring();
+  document.querySelectorAll("[data-lock]").forEach(x => { x.disabled = S.running; });
   ["newBtn", "openBtn"].forEach(id => $(id).disabled = S.running);
   const d = S.dataset;
   $("fileTop").innerHTML = d ? "<b>" + esc(d.name) + "</b> · " + d.n + " points" : "no survey file";
-  $("dsInfo").innerHTML = d ? '<div class="path" title="' + esc(d.path) + '"><b>' + esc(d.path.split(/[\\/]/).pop()) + '</b><button class="mini" data-copy="' + esc(d.path) + '">Copy path</button></div>' +
-    '<div style="margin-top:6px">' + d.n + " points · " + esc(d.fmt_label) + (d.kind === "list" ? " (no raw data)" : d.kind === "idx" ? " (read only)" : "") + "</div>"
-    : "No survey file yet. Start recording to create one, or open instrument data or a point list.";
+  $("dsInfo").innerHTML = d ? fileHtml(d.path, '<button class="mini" id="dsFolder" title="Open the folder">Folder</button><button class="mini" id="dsClose" title="' + (S.running ? "Stop recording to close the file" : "Close this file - nothing is deleted") + '"' + (S.running ? " disabled" : "") + ">✕</button>") + '<div class="hint" style="margin-top:5px">' + d.n + " points · " + esc(d.fmt_label) + (d.kind === "list" ? " (no raw data)" : d.kind === "idx" ? " (read only)" : "") + "</div>"
+    : '<div class="hint">None yet. Recording creates one, or open instrument data or a point list.</div>';
+  if (d) { $("dsFolder").onclick = () => openFolder(); $("dsClose").onclick = async () => { try { await api("/api/dataset/close", {}); } catch (e) { toast(e.message, true); } }; }
   renderMaster(); renderCad();
-  $("csvPath").innerHTML = d ? '<div class="path" title="' + esc(d.csv) + '"><b>' + esc(d.csv.split(/[\\/]/).pop()) + '</b><button class="mini" data-copy="' + esc(d.csv) + '">Copy path</button></div>' : '<div class="hint">No survey file open.</div>';
-  document.querySelectorAll("[data-copy]").forEach(x => x.onclick = () => copy(x.dataset.copy));
   $("noSerial").classList.toggle("hidden", !!S.pyserial);
   if (S.python) { const q = /\s/.test(S.python) ? '"' + S.python + '"' : S.python; $("pyCmd").textContent = (S.platform === "win32" ? "& " + q : q) + " -m pip install pyserial"; $("pyExe").textContent = " (" + S.python + ")"; }
 }
 function renderCrs() {
   const s = S.settings;
+  $("crsLocal").classList.toggle("hidden", !s.crs);
   $("crsInfo").innerHTML = s.crs ? "<b>" + esc(s.crs) + "</b> · " + esc(s.crs_name) : "<b>Local system</b> - the plan uses the coordinates as measured; no map.";
   try { CRS = s.crs_def ? Proj.parse(s.crs_def) : null; } catch (e) { CRS = null; toast(s.crs + ": " + e.message, true); }
   TF = {};
@@ -10255,19 +12132,34 @@ $("runBtn").addEventListener("click", async () => {
   const b = $("runBtn"); b.disabled = true;
   try {
     if (S.running) { await api("/api/stop", {}); S = await api("/api/state"); applyState(); offerTransfer(); }
-    else { clearTimeout(saveT); const p = pending; pending = {}; await api("/api/start", p); }
+    else if (!S.old_station || await askOldStation()) { clearTimeout(saveT); const p = pending; pending = {}; await api("/api/start", p); instBusy = false; renderGroups(); }
   } catch (e) { toast(e.message, true); }
   b.disabled = false;
 });
 
+// a station from yesterday or another file must not be used without being asked for
+function askOldStation() {
+  const c = S.settings.rstation, inUse = S.settings.source !== "replay"; if (!inUse) return Promise.resolve(true);
+  return new Promise(ok => {
+    modal("<h3>Is the instrument still at station " + esc(c.name) + "?</h3><div class=\"hint\">Station <b>" + esc(c.name) + "</b> was set in AS4Field on " + esc(c.time || "?") +
+      ". If the instrument was moved, turned off or set up again since then, forget it - otherwise every point lands in the wrong place.</div>" +
+      '<div class="btns"><button class="btn" id="osKeep">Not moved - keep it</button><button class="btn primary" id="osForget">Forget it</button></div>');
+    const end = async (f) => { OSDONE = null; closeModal(); try { await f(); ok(true); } catch (e) { toast(e.message, true); ok(false); } };
+    $("osKeep").onclick = () => end(() => api("/api/station/keep", {}));
+    $("osForget").onclick = () => end(async () => { await api("/api/settings", {rstation: {}}); S.settings.rstation = {}; });
+    OSDONE = () => ok(false);
+  });
+}
+let OSDONE = null;
+
 /* ======================= master file ======================= */
+const MSTATE = {new: "not transferred yet", changed: "changed since the transfer", done: "up to date", empty: "nothing measured yet", self: "open as the survey"};
 function masterState() { return S && S.dataset && S.dataset.master; }
 function renderMaster() {
   const m = S.dataset ? S.dataset.master : (S.settings.master ? {path: S.settings.master, name: S.settings.master.split(/[\\/]/).pop(), exists: true} : null);
-  const txt = {new: "today's measurements are not in it yet", changed: "changed since the last transfer", done: "up to date", empty: "nothing measured yet", self: "this is the master file itself"};
-  $("masterInfo").innerHTML = m ? '<div class="path" title="' + esc(m.path) + '"><b>' + esc(m.name) + '</b><button class="mini" data-copy="' + esc(m.path) + '">Copy path</button></div>' +
-    (m.state ? '<div style="margin-top:6px">' + (m.exists ? "" : "<b>not found</b> · ") + esc(txt[m.state] || "") + (m.state === "changed" || m.state === "done" ? " · " + m.sent + " points sent" : "") + "</div>" : "")
-    : "No master file chosen - the day files stand on their own.";
+  $("masterInfo").innerHTML = m ? fileHtml(m.path) + (m.state ? '<div class="hint" style="margin-top:5px">' + (m.exists ? "" : "<b>not found</b> · ") + esc(MSTATE[m.state] || "") + (m.state === "changed" || m.state === "done" ? " · " + m.sent + " points sent" : "") + "</div>" : "")
+    : '<div class="hint">None: every day keeps its own file.</div>';
+  $("mfSend").classList.toggle("hidden", !m);
   $("mfSend").disabled = !m || !S.dataset || !(m.state === "new" || m.state === "changed");
   $("mfSend").classList.toggle("primary", !!(m && (m.state === "new" || m.state === "changed")));
 }
@@ -10281,8 +12173,9 @@ function offerTransfer(then) {
   if (!m || !(m.state === "new" || m.state === "changed")) { if (then) then(); return false; }
   modal("<h3>Transfer to the master file?</h3><div class=\"hint\">" + esc(S.dataset.name) + ": " + S.dataset.n + " points " + (m.state === "changed" ? "(changed since the last transfer - the day's block in the master file is replaced)" : "") +
     " → <b>" + esc(m.name) + "</b>. The day file stays as it is.</div>" +
-    '<div class="btns"><button class="btn" id="mCancel">Not now</button><button class="btn primary" id="mOk">Transfer</button></div>');
+    '<div class="btns"><button class="btn" id="mCancel">Not now</button><button class="btn" id="mDay">End of the day…</button><button class="btn primary" id="mOk">Transfer</button></div>');
   $("mCancel").onclick = () => { closeModal(); if (then) then(); };
+  $("mDay").onclick = () => { closeModal(); goTo("export", "day"); };
   $("mOk").onclick = async () => { const ok = await transfer(); closeModal(); if (ok && then) then(); };
   return true;
 }
@@ -10292,7 +12185,7 @@ function renderCad() {
   const st = S.style || {};
   $("cadInfo").innerHTML = st.source ? 'From <span class="path" title="' + esc(st.source) + '"><b>' + esc(st.source.split(/[\\/]/).pop()) + "</b></span>" +
     (S.settings.cad_settings ? "" : " (global AS4CAD settings)") : "AS4CAD default symbols and colours.";
-  $("cadReset").disabled = !S.settings.cad_settings;
+  $("cadReset").classList.toggle("hidden", !S.settings.cad_settings);
 }
 $("cadChoose").onclick = async () => { try { await api("/api/cad/settings", {}); } catch (e) { toast(e.message, true); } };
 $("cadReset").onclick = async () => { try { await api("/api/cad/settings", {path: ""}); } catch (e) { toast(e.message, true); } };
@@ -10302,7 +12195,11 @@ let fitWhenLoaded = false;
 async function loadPlan() {
   try {
     const p = await api("/api/plan");
-    PLAN = p; PLAN.path = S && S.dataset && S.dataset.path; buildIndex(); renderRows(); renderLast(); renderTools(); if (UI.dtab === "db") renderDbTable(false);
+    const old = PLAN.path; PLAN = p; PLAN.path = S && S.dataset && S.dataset.path; buildIndex();
+    if (PLAN.path !== old) $("dayList").innerHTML = $("dayRes").innerHTML = "";     // of another survey file
+    if (sel && (sel.line ? !(sel.line = p.items.find(x => x.k === sel.line.k && x.g === sel.line.g)) : sel.row >= p.rows.length)) sel = null;
+    if (popEl && popEl.again && !(popEl.dirty && popEl.dirty())) popEl.again();
+    renderRows(); renderLast(); findsSoon(); renderTools(); renderDTabs(); if (UI.dtab === "db") renderDbTable(false);
     if (fitWhenLoaded && p.bounds) { fit(p.bounds); fitWhenLoaded = false; }
     draw();
   } catch (e) { toast(e.message, true); }
@@ -10417,7 +12314,7 @@ function buildLayers() {
   const gk = new Set([...GSEL].map(it => it.g)); GSEL = new Set(PLAN.items.filter(it => it.k !== "pt" && gk.has(it.g)));
   renderLayerPanel();
 }
-const visible = (it) => !it.L || !HIDDEN.has(it.L);
+const visible = (it) => !HIDDEN.size || ((!it.L || !HIDDEN.has(it.L)) && (it.t !== "vertex" || !HIDDEN.has(rowLayer(it.row))));     // vertices go with their line
 // the layer of a measured point: of its symbol, else of the line or polygon it belongs to
 let ROWLY = null;
 function rowLayer(i) {
@@ -10462,7 +12359,6 @@ function renderLayerPanel() {
   const box = $("lyList"); if (!box) return;
   const q = $("lyFilter").value.trim().toLowerCase(), order = UI.lysort || "name", lastRow = PLAN.rows.length - 1;
   let list = [...LYR.values()];
-  $("lyCount").textContent = list.filter(L => !L.special).length || "";
   if (q) list = list.filter(L => L.name.toLowerCase().includes(q) || L.items.some(it => it.k === "line" && it.g.toLowerCase().includes(q)) || (L.items[0] && PLAN.rows[L.first] && normCode(PLAN.rows[L.first][4]).toLowerCase() === q));
   const sorter = order === "recent" ? (a, b) => b.last - a.last : (a, b) => natCmp(a.name, b.name);
   const main = list.filter(L => !L.special).sort(sorter), special = list.filter(L => L.special).sort(sorter);
@@ -10473,20 +12369,16 @@ function renderLayerPanel() {
     const gsel = L.geoms.filter(it => GSEL.has(it));
     const sub = LYOPEN.has(L.name) && L.geoms.length ? '<div class="ly-sub">' + (gsel.length ? '<div class="ly-gbar"><b>' + gsel.length + ' selected</b><button class="mini" data-gz="' + esc(L.name) + '">Zoom</button><button class="mini" data-gd="' + esc(L.name) + '">Delete…</button><button class="mini" data-gc="' + esc(L.name) + '">✕</button></div>' : "") + L.geoms.slice().sort((a, b) => natCmp(a.g, b.g)).map(it =>
       '<div class="ly-g' + (sel && sel.line === it ? " sel" : "") + (GSEL.has(it) ? " gs" : "") + '" data-gi="' + PLAN.items.indexOf(it) + '"><b>' + esc(it.g) + "</b><span>" + esc(GKIND(it)) + "</span><small>" + (it.k === "hole" ? "Ø " + Math.round(it.r * 200) + " cm" : it.p.length + " pts") + "</small></div>").join("") + "</div>" : "";
-    return '<div class="ly' + (HL.has(L.name) ? " hl" : "") + (HIDDEN.has(L.name) ? " off" : "") + '" data-ly="' + esc(L.name) + '" title="Click: highlight · Ctrl/Cmd-click: add or remove · Shift-click: a range · double-click: zoom">' +
+    return '<div class="ly' + (HL.has(L.name) ? " hl" : "") + (HIDDEN.has(L.name) ? " off" : "") + '" data-ly="' + esc(L.name) + '" title="Click: select · Ctrl/Cmd + click: one more · Shift + click: a range · double click: zoom">' +
       '<button class="eye" data-eye title="Show / hide">' + (HIDDEN.has(L.name) ? EYE_OFF : EYE_ON) + "</button>" +
       (L.geoms.length ? '<span class="sw pick' + (ownColors()[L.name] ? " own" : "") + '" data-sw title="Colour of its lines and polygons (right-click: back)" style="background:' + esc(col) + '"></span>'
                       : '<span class="sw" style="background:' + esc(col) + '"></span>') + '<div class="ly-n"><b>' + esc(L.name) + "</b>" + (L.last === lastRow && S && S.running ? '<i class="now" title="last measurement"></i>' : "") +
       '<small title="' + esc(countText(L.n) + zt) + '">' + esc(countText(L.n)) + "</small></div>" +
-      '<button class="mini" data-lyz title="Zoom to">⤢</button>' + (L.geoms.length ? '<button class="mini" data-lyx title="Lines and polygons">' + (LYOPEN.has(L.name) ? "▾" : "▸") + "</button>" : '<span style="width:22px"></span>') + "</div>" + sub;
+      (L.geoms.length ? '<button class="mini" data-lyx title="Lines and polygons">' + (LYOPEN.has(L.name) ? "▾" : "▸") + "</button>" : "") + "</div>" + sub;
   };
-  box.innerHTML = (main.length ? main.map(row).join("") : '<div class="hint">' + (PLAN.rows.length ? "No layer fits the filter." : "No measurements yet.") + "</div>") +
+  box.innerHTML = (main.length ? main.map(row).join("") : '<div class="nothing">' + (PLAN.rows.length ? "No layer fits the filter." : "No measurements yet.") + "</div>") +
     (special.length ? '<div class="ly-sec">Other layers</div>' + special.map(row).join("") : "");
   renderLySel();
-  const LY = layerSettings();
-  $("lyInfo").innerHTML = "Named as AS4IMPORT names them: layer field <b>" + esc(LY.field === "Template" ? "Template " + LY.tpl : LY.field) + "</b>" +
-    (S && S.style && S.style.source ? " (from " + esc(S.style.source.split(/[\\/]/).pop()) + ")" : " (AS4CAD defaults)") +
-    ". Click a layer to highlight it, Ctrl/Cmd-click to add or remove one, Shift-click for all layers in between, double-click to zoom to it. The eye hides it in the plan and in 3D. In edit mode only points of highlighted layers can be moved.";
 }
 let HLANCHOR = null, GSEL = new Set(), GANCHOR = null;
 function itemsBounds(its, pad) {
@@ -10508,34 +12400,37 @@ function deleteAsk(its, what) {
   const rows = rowsOf(its); if (!rows.length) { toast("Nothing to delete (stations stay)", true); return; }
   const ids = rows.map(r => PLAN.rows[r][0]);
   modal("<h3>Delete " + esc(what) + "?</h3><div class=\"hint\"><b>" + rows.length + " measurement" + (rows.length > 1 ? "s" : "") + "</b> are removed from the survey file (" + esc(ids.slice(0, 6).join(", ")) + (ids.length > 6 ? " …" : "") +
-    "). Undo (Ctrl+Z) brings them back as long as AS4Field is open.</div>" +
+    "). " + UNDO + "</div>" +
     '<div class="btns"><button class="btn" id="mCancel">Cancel</button><button class="btn danger" id="mOk">Delete ' + rows.length + "</button></div>");
   $("mCancel").onclick = closeModal;
   $("mOk").onclick = async () => {
     try { const j = await api("/api/edit/delete", {rows, what}); closeModal(); GSEL.clear(); sel = null; toast(j.msg + " · Ctrl+Z undoes it"); } catch (e) { toast(e.message, true); }
   };
 }
-function renderLySel() {
-  const box = $("lySel"), names = [...HL].filter(n => LYR.has(n)), none = names.length ? "" : " disabled";
-  const allOff = names.length && names.every(n => HIDDEN.has(n));
+function renderLySel() {     // one line, always there: what can be done with the selected layers
+  const names = [...HL].filter(n => LYR.has(n)), off = [...HIDDEN].filter(n => LYR.has(n)).length, box = $("lySel"), all = names.every(n => HIDDEN.has(n)), n = [...LYR.values()].filter(L => !L.special).length;
+  const bt = (a, t, title, c) => '<button class="btn' + (c || "") + '" data-ls="' + a + '"' + (title ? ' title="' + title + '"' : "") + ">" + t + "</button>";
   box.classList.toggle("on", !!names.length);
-  box.innerHTML = '<span class="lysel-t">' + (names.length ? names.length + " selected" : "Selected layers:") + "</span>" +
-    '<button class="btn" data-ls="' + (allOff ? "show" : "hide") + '"' + none + ">" + (allOff ? "Show" : "Hide") + '</button><button class="btn" data-ls="only"' + none + '>Only these</button><button class="btn" data-ls="zoom"' + none + '>Zoom</button><button class="btn danger" data-ls="del"' + none + ">Delete…</button>";
+  box.innerHTML = names.length ? "<span><b>" + names.length + "</b> selected</span>" + bt(all ? "show" : "hide", all ? "Show" : "Hide") + bt("only", "Only", "Hide all others") + bt("zoom", "Zoom") + bt("more", "⋯", "More", " dots")
+    : "<span>" + (off ? off + " of " + LYR.size + " hidden" : n ? n + (n === 1 ? " layer" : " layers") + " · click to select" : "") + "</span>" + (off ? bt("all", "Show all") : "");
 }
+function showAllLayers() { HIDDEN.clear(); saveHidden(); renderLayerPanel(); draw(); }
+function clearHL() { HL.clear(); if (!M3.on) $("cursor").textContent = ""; renderLayerPanel(); draw(); }
 $("lySel").addEventListener("click", e => {
   const b = e.target.closest("[data-ls]"); if (!b) return;
   const names = [...HL].filter(n => LYR.has(n)), a = b.dataset.ls;
-  if (a === "hide") names.forEach(n => HIDDEN.add(n));
-  else if (a === "show") names.forEach(n => HIDDEN.delete(n));
-  else if (a === "only") { HIDDEN = new Set([...LYR.keys()].filter(n => !HL.has(n))); }
-  else if (a === "zoom") { fit(itemsBounds(names.flatMap(n => LYR.get(n).items), 1)); return; }
-  else if (a === "del") {
-    const special = names.filter(n => LYR.get(n).special);
-    if (special.length) { toast("Layers such as " + special[0] + " cannot be deleted as a whole - delete the features", true); return; }
-    deleteAsk(names.flatMap(n => LYR.get(n).items), names.length === 1 ? "layer " + names[0] : names.length + " layers (" + names.slice(0, 4).join(", ") + (names.length > 4 ? " …" : "") + ")"); return;
-  }
+  if (a === "all") { showAllLayers(); return; }
+  if (a === "zoom") { fit(itemsBounds(names.flatMap(n => LYR.get(n).items), 1)); return; }
+  if (a === "more") { openMenu(b, [["Clear the selection", clearHL], ["Show all layers", showAllLayers, {off: !HIDDEN.size}], ["Delete…", () => delLayers(names), {a: "del", danger: true}]]); return; }
+  if (a === "only") HIDDEN = new Set([...LYR.keys()].filter(n => !HL.has(n) && n !== "as4_vertices"));
+  else for (const n of names) a === "hide" ? HIDDEN.add(n) : HIDDEN.delete(n);
   saveHidden(); renderLayerPanel(); draw();
 });
+function delLayers(names) {
+  const special = names.find(n => LYR.get(n).special);
+  if (special) { toast("Layers such as " + special + " cannot be deleted as a whole - delete the features", true); return; }
+  deleteAsk(names.flatMap(n => LYR.get(n).items), names.length === 1 ? "layer " + names[0] : names.length + " layers (" + names.slice(0, 4).join(", ") + (names.length > 4 ? " …" : "") + ")");
+}
 function toggleHL(name, add, range) {
   if (range && HLANCHOR && LYR.has(HLANCHOR)) {    // Shift: all layers between the last one clicked and this one, as listed
     const order = [...document.querySelectorAll("#lyList [data-ly]")].map(x => x.dataset.ly);
@@ -10590,7 +12485,6 @@ $("lyList").addEventListener("click", e => {
     for (const n of names) off ? HIDDEN.add(n) : HIDDEN.delete(n);
     saveHidden(); renderLayerPanel(); draw(); return;
   }
-  if (e.target.closest("[data-lyz]")) { zoomLayer(name); return; }
   if (e.target.closest("[data-lyx]")) { LYOPEN.has(name) ? LYOPEN.delete(name) : LYOPEN.add(name); renderLayerPanel(); return; }
   if (e.target.closest("[data-sw]")) { const L = LYR.get(name); if (L) pickColor(geomColor(L.geoms[0]), c => setOwnColor(name, c, true), c => setOwnColor(name, c)); return; }
   toggleHL(name, e.ctrlKey || e.metaKey, e.shiftKey);
@@ -10599,8 +12493,6 @@ $("lyList").addEventListener("contextmenu", e => { const sw = e.target.closest("
 $("lyList").addEventListener("dblclick", e => { const r = e.target.closest("[data-ly]"); if (r && !e.target.closest("button")) { HL.clear(); HL.add(r.dataset.ly); renderLayerPanel(); zoomLayer(r.dataset.ly); } });
 $("lyFilter").addEventListener("input", renderLayerPanel);
 $("lySort").addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; UI.lysort = b.dataset.v; saveView(); renderLayerPanel(); });
-$("lyShowAll").onclick = () => { HIDDEN.clear(); saveHidden(); renderLayerPanel(); draw(); };
-$("lyHlOff").onclick = () => { HL.clear(); renderLayerPanel(); draw(); };
 function showLayerInPanel(name) {
   if (!name || UI.tab !== "layers") return;
   const r = [...document.querySelectorAll("#lyList [data-ly]")].find(x => x.dataset.ly === name); if (r) r.scrollIntoView({block: "nearest"});
@@ -10616,7 +12508,7 @@ async function crsFor(code) {
 }
 const CRSDEF = {};
 function renderLayers() {
-  const box = $("layerList");
+  const box = $("layerList"); renderGroups();
   if (!LAYERS.length) { box.innerHTML = '<div class="hint">No data loaded.</div>'; return; }
   box.innerHTML = LAYERS.map(L => {
     const P = PREP[L.id], prob = P && P.problem;
@@ -10676,7 +12568,7 @@ $("addWeb").onclick = () => {
   modal("<h3>Data from the web</h3>" +
     '<label class="f">Address<input type="text" id="wUrl" placeholder="https://.../wfs  ·  https://.../wms  ·  https://.../plan.zip" value="' + esc(UI.lastWeb || "") + '"></label>' +
     '<div class="seg" id="wKind"><button data-v="auto" class="on">Detect</button><button data-v="wfs">WFS</button><button data-v="wms">WMS</button><button data-v="file">File</button></div>' +
-    '<div id="wRes" class="hint">WFS: vector data, fetched once for the current view and kept as a local copy (Refresh fetches again). WMS: images, asked for while the layer is switched on. File: downloaded once. After a restart nothing is fetched by itself.</div>' +
+    '<div id="wRes" class="hint">WFS: vector data of the present view, kept as a copy. WMS: images, asked for while they are switched on. File: downloaded once.</div>' +
     '<div class="btns"><button class="btn" id="mCancel">Cancel</button><button class="btn" id="wLook">Look</button><button class="btn primary" id="mOk" disabled>Add</button></div>');
   let kind = "auto", res = null;
   $("wKind").onclick = e => { const b = e.target.closest("button"); if (!b) return; kind = b.dataset.v; $("wKind").querySelectorAll("button").forEach(x => x.classList.toggle("on", x === b)); };
@@ -10779,7 +12671,9 @@ function colors() {
 }
 function resize() {
   DPR = window.devicePixelRatio || 1;
-  const r = $("mapbox").getBoundingClientRect(); W = r.width; H = r.height;
+  const r = $("mapbox").getBoundingClientRect(), t = document.querySelector(".tools"); W = r.width; H = r.height;
+  $("mapbox").classList.toggle("low", H < 340);
+  $("mapbox").classList.toggle("tight", W < 640 || t.lastElementChild.offsetLeft < t.firstElementChild.offsetLeft);     // no room beside the toolbar
   cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR); draw();
 }
 window.addEventListener("resize", resize);
@@ -10810,10 +12704,10 @@ function render() {
   drawLayers();
   drawPlan(PLAN.items, false);
   drawMarks();
-  drawMeas(); drawStation();
-  drawEdit();
+  drawLimit(); drawMeas(); drawFixed(); drawStake(); if (!PRN || !PRN.busy) drawStation();
+  drawEdit(); drawPrint();
   updateScale();
-  if (Date.now() - lastAt < 4000) draw();
+  if (Date.now() - lastAt < 4000 && !pulseT) pulseT = setTimeout(() => { pulseT = 0; draw(); }, 160);   // the ring around the new point; slow devices redraw the whole plan for it
 }
 function drawGrid() {
   const C = colors(), target = 110 / V.s, p = Math.pow(10, Math.floor(Math.log10(target)));
@@ -10956,11 +12850,11 @@ function cadLabel(it, muted) {
   }
 }
 let LBOX = [];
-function label(t, x, y, color, size, rot, align, nohalo) {
+function label(t, x, y, color, size, rot, align, nohalo, must) {     // must: drawn even where other names are
   const C = colors();
   if (!nohalo) {
     const w = t.length * size * 0.62, x0 = align === "center" ? x - w / 2 : x, b = [x0 - 2, y - size / 2 - 2, x0 + w + 2, y + size / 2 + 2];
-    for (const o of LBOX) if (!(b[2] < o[0] || b[0] > o[2] || b[3] < o[1] || b[1] > o[3])) return;
+    if (!must) for (const o of LBOX) if (!(b[2] < o[0] || b[0] > o[2] || b[3] < o[1] || b[1] > o[3])) return;
     LBOX.push(b);
   }
   ctx.save(); ctx.translate(x, y); if (rot) ctx.rotate(-rot * Math.PI / 180);
@@ -11129,7 +13023,8 @@ $("tileOk").onclick = () => {
 const TILES = new Map();
 function renderMapHint() {
   const s = S.settings;
-  $("mapHint").textContent = !CRS ? "A map needs the coordinate system of the survey (above)." : s.map_on ? "" : "Switched off - the plan works without a map.";
+  $("mapHint").innerHTML = CRS ? "" : 'A map needs the coordinate system of the survey. <button class="mini link" id="mapCrs">Choose it…</button>';
+  if (!CRS) $("mapCrs").onclick = () => { openGroup("crs"); $("crsInput").focus(); };
   const src = mapSource();
   const wms = LAYERS.filter(L => L.kind === "wms" && L.on).map(L => "WMS: " + esc((L.url || "").replace(/^https?:\/\//, "").split("/")[0]));
   $("attr").innerHTML = [s.map_on && CRS ? esc(src.attr) : ""].concat(CRS ? wms : []).filter(Boolean).join(" · ");
@@ -11289,7 +13184,7 @@ function reset3d(b) {
   M3.t = [0, 0, (hi - lo) * M3.ex / 2];
   M3.dist = Math.max(w, (hi - lo) * M3.ex) / (2 * Math.tan(M3.fov / 2)) * 1.25;
   M3.yaw = 0.5; M3.pitch = 0.6; M3.w = w;
-  if (M3.fly) flyMode(false, true);
+  if (M3.fly) flyMode(false);
   $("zLo").textContent = lo.toFixed(2); $("zHi").textContent = hi.toFixed(2);
 }
 function camera() {
@@ -11391,7 +13286,7 @@ function render3d() {
   if (lp) { const a = p3(lp.x, lp.y, lp.z); if (a) { ctx.strokeStyle = C.fg; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(a[0], a[1], 7, 0, 6.3); ctx.stroke(); } }
   if (sel && sel.row != null) { const q = rowPoint(sel.row), a = q && p3(q.x, q.y, q.z); if (a) { ctx.strokeStyle = C.fg; ctx.setLineDash([3, 3]); ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(a[0], a[1], 10, 0, 6.3); ctx.stroke(); ctx.setLineDash([]); } }
   if (hover3) { const a = p3(hover3.x, hover3.y, hover3.z); if (a) { ctx.strokeStyle = C.accent; ctx.lineWidth = 2; ctx.strokeRect(a[0] - 5, a[1] - 5, 10, 10); } }
-  if (EDRAG) dragPreview(q => p3(q[0], q[1], q[2]));
+  drawEdit();
   // north arrow
   const o = p3(M3.O[0], M3.O[1], null), n = p3(M3.O[0], M3.O[1] + 1, null);
   if (o && n) { const ang = Math.atan2(n[0] - o[0], o[1] - n[1]); ctx.save(); ctx.translate(W - 80, H - 40); ctx.rotate(ang); ctx.fillStyle = C.fg; ctx.beginPath(); ctx.moveTo(0, -14); ctx.lineTo(6, 8); ctx.lineTo(0, 4); ctx.lineTo(-6, 8); ctx.closePath(); ctx.fill(); ctx.restore(); label("N", W - 80, H - 62, C.fg, 11, 0, "center"); }
@@ -11406,19 +13301,19 @@ function hit3(px, py) {
   return best ? {k: "geom", it: best} : null;
 }
 function nearest3(px, py, tol) {
-  let best = -1, bd = tol * tol;
-  PLAN.rows.forEach((r, i) => { if (!rowVisible(i)) return; const a = p3(+r[1], +r[2], +r[3]); if (!a) return; const d = (a[0] - px) ** 2 + (a[1] - py) ** 2; if (d < bd) { bd = d; best = i; } });
+  let best = -1, bd = tol * tol; const vis = rowsVisible();
+  PLAN.rows.forEach((r, i) => { if (!vis(i)) return; const a = p3(+r[1], +r[2], +r[3]); if (!a) return; const d = (a[0] - px) ** 2 + (a[1] - py) ** 2; if (d < bd) { bd = d; best = i; } });
   return best;
 }
 function set3d(on) {
-  if (on && MEAS) measOn(false);
+  if (on && MEAS) measOn(false); if (GRID) gridEnd();
   EDRAG = null; if (EDIT) EDIT.ghost = null;
   if (!on && M3.fly) { M3.fly = false; FLY.keys.clear(); FLY.v = [0, 0, 0]; }
   M3.on = on; UI.m3 = on;
   $("btn3d").classList.toggle("on", on); $("leg3d").classList.toggle("hidden", !on);
   $("scale").classList.toggle("hidden", on);
   closePop(); hover = null; hover3 = null;
-  if (on) { reset3d(); flyHud(); $("cursor").textContent = "3D view"; }
+  if (on) { reset3d(); flyHud(); } else $("cursor").textContent = "";
   $("attr").classList.toggle("hidden", on);
   draw(); saveView();
 }
@@ -11428,18 +13323,16 @@ $("exRange").addEventListener("input", () => { const e = +$("exRange").value; M3
 /* ---- flying through the 3D view: W A S D, Q up, E down, with a little inertia ---- */
 const FLY = {keys: new Set(), v: [0, 0, 0], last: 0, raf: 0, MIN: 0.05, MAX: 100};
 const flyFmt = (v) => v < 1 ? v.toFixed(2) : v < 10 ? v.toFixed(1) : Math.round(v);
+const hint3 = () => matchMedia("(pointer:coarse)").matches ? "Drag: turn · two fingers: zoom" : M3.fly ? "W A S D · Q E · " + flyFmt(M3.speed) + " m/s (wheel) · Esc: orbit" : "Drag: turn · Shift + drag: move · wheel: zoom";
 function flyHud() {
   $("flySeg").querySelectorAll("button").forEach(b => b.classList.toggle("on", (b.dataset.v === "fly") === M3.fly));
-  $("hint3d").innerHTML = M3.fly
-    ? "<b>Speed " + flyFmt(M3.speed) + " m/s</b> · W A S D: fly · Q / E: up / down · Shift: faster · drag (wheel pressed or left): look · wheel: speed · Esc: back to orbit"
-    : "Drag: turn · right-drag or Shift: move · wheel: zoom · W A S D: fly";
+  $("cursor").textContent = hint3();
 }
-function flyMode(on, quiet) {
+function flyMode(on) {
   if (on === M3.fly) return;
   if (on) {
     const c = camera(); M3.eye = c.eye.slice(); M3.fly = true;
     if (!M3.speed) M3.speed = Math.min(Math.max(M3.w / 12, 0.5), 10);
-    if (!quiet) toast("Fly: W A S D, Q / E up and down. The mouse wheel sets the speed, drag to look. Esc returns to orbit.");
   } else {
     // back to orbiting a point a little ahead of the camera
     const c = camera(); M3.fly = false; FLY.keys.clear(); FLY.v = [0, 0, 0];
@@ -11470,7 +13363,9 @@ $("flySeg").addEventListener("click", e => { const b = e.target.closest("button"
 document.addEventListener("keyup", e => { const k = e.key.toLowerCase(); FLY.keys.delete(k === "shift" ? "shift" : k); });
 window.addEventListener("blur", () => FLY.keys.clear());
 cv.addEventListener("mousedown", e => { if (e.button === 1) e.preventDefault(); });   // no auto-scroll on the pressed wheel
-cv.addEventListener("contextmenu", e => { if (M3.on) e.preventDefault(); });
+let marked = "";      // the text marked before the click: some systems mark the word under a right click
+document.addEventListener("pointerdown", () => { marked = String(getSelection()); }, true);
+document.addEventListener("contextmenu", e => { if (!marked && !e.target.closest("input, textarea")) e.preventDefault(); });     // the browser's menu only for copying and pasting
 
 /* ======================= view: pan, zoom, pick ======================= */
 function fit(b) {
@@ -11491,7 +13386,7 @@ function zoomAt(f, px, py) {
 $("zIn").onclick = () => zoomAt(1.6, W / 2, H / 2);
 $("zOut").onclick = () => zoomAt(1 / 1.6, W / 2, H / 2);
 $("zFit").onclick = () => fit(PLAN.bounds || unionBounds(Object.values(PREP).map(p => p.bounds)));
-$("zAll").onclick = () => fit(unionBounds([PLAN.bounds].concat(LAYERS.filter(l => l.on).map(l => PREP[l.id] && PREP[l.id].bounds))));
+const zoomAll = () => fit(unionBounds([PLAN.bounds].concat(LAYERS.filter(l => l.on).map(l => PREP[l.id] && PREP[l.id].bounds))));
 $("undoBtn").onclick = async () => { try { const j = await api("/api/undo", {}); toast(j.msg); } catch (e) { toast(e.message, true); } };
 let viewT = null;
 function saveView() { clearTimeout(viewT); viewT = setTimeout(() => api("/api/view", {view: V, ui: UI}).catch(() => {}), 600); }
@@ -11502,11 +13397,15 @@ cv.addEventListener("wheel", e => {
 }, {passive: false});
 const ptrs = new Map(); let drag = null, moved = false, pinch = null;
 cv.addEventListener("pointerdown", e => {
-  cv.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, [e.clientX, e.clientY]); moved = false;
+  cv.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, [e.clientX, e.clientY]); if (ptrs.size === 1) moved = false;
   if (e.button === 1) e.preventDefault();
-  if (EDIT && e.button === 0 && ptrs.size === 1 && !e.shiftKey && !popEl) {
-    const r = cv.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top, i = editPick(px, py);
-    if (i >= 0) { const q = PLAN.rows[i]; EDRAG = {row: i, x0: +q[1], y0: +q[2], z0: +q[3], sx: px, sy: py, on: false, cur: null}; drag = null; hideTip(); return; }
+  if (GRID && e.button === 0 && ptrs.size === 1 && !e.shiftKey) {
+    const r = cv.getBoundingClientRect(); if (gridDown(e.clientX - r.left, e.clientY - r.top, e.pointerType === "mouse" ? 14 : 26)) { drag = null; return; }
+  }
+  if (ptrs.size === 2 && GRID) GRID.drag = null;
+  if (EDIT && STN.pick < 0 && e.button === 0 && ptrs.size === 1 && !e.shiftKey && !popEl) {
+    const r = cv.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top, m = e.pointerType === "mouse", i = editPick(px, py, m ? 9 : 20), g = i < 0 && editGhost(px, py, m ? 9 : 18), q = i >= 0 ? PLAN.rows[i] : g && ["", g.x, g.y, g.z || 0];
+    if (q) { EDRAG = {row: i, ghost: g || null, x0: +q[1], y0: +q[2], z0: +q[3], sx: px, sy: py, on: false, cur: null}; drag = null; hideTip(); return; }
   }
   if (ptrs.size === 2 && EDRAG) { EDRAG = null; draw(); }
   if (ptrs.size === 1) drag = {x: e.clientX, y: e.clientY, cx: V.cx, cy: V.cy, yaw: M3.yaw, pitch: M3.pitch, t: M3.t.slice(), pan: e.button === 2 || e.shiftKey};
@@ -11515,8 +13414,9 @@ cv.addEventListener("pointerdown", e => {
 cv.addEventListener("pointermove", e => {
   const r = cv.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top;
   if (ptrs.has(e.pointerId)) ptrs.set(e.pointerId, [e.clientX, e.clientY]);
+  if (GRID && GRID.drag && ptrs.has(e.pointerId)) { gridMove(px, py, e.altKey); return; }
   if (EDRAG && ptrs.has(e.pointerId)) {
-    if (!EDRAG.on && Math.abs(px - EDRAG.sx) + Math.abs(py - EDRAG.sy) > 4) { EDRAG.on = true; cv.classList.add("dragging"); closePop(); }
+    if (!EDRAG.on && Math.abs(px - EDRAG.sx) + Math.abs(py - EDRAG.sy) > (e.pointerType === "mouse" ? 4 : 14)) { if (!PLAN.can_add) return; EDRAG.on = true; cv.classList.add("dragging"); closePop(); }
     if (EDRAG.on) editDragMove(px, py, e.altKey);
     return;
   }
@@ -11531,7 +13431,8 @@ cv.addEventListener("pointermove", e => {
   }
   if (drag) {
     const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
-    if (Math.abs(dx) + Math.abs(dy) > 3) { moved = true; cv.classList.add("dragging"); }
+    if (!moved && Math.hypot(dx, dy) <= (e.pointerType === "mouse" ? 4 : 14) + (STN.pick >= 0 ? 6 : 0)) return;
+    moved = true; cv.classList.add("dragging");
     if (M3.on && M3.fly) {    // look around: right = turn right, up = look up
       M3.yaw = drag.yaw - dx * 0.004; M3.pitch = Math.min(1.5, Math.max(-1.5, drag.pitch + dy * 0.004)); draw(); return;
     }
@@ -11546,9 +13447,19 @@ cv.addEventListener("pointermove", e => {
     }
     V.cx = drag.cx - dx / V.s; V.cy = drag.cy + dy / V.s; draw(); return;
   }
+  if (STN.pick >= 0) {      // the point that a click would take
+    if (M3.on) CAM = camera();
+    const g = editSnap(px, py, -1, PICK_R), a = STN.ghost; STN.ghost = g && g.snap === "point" ? g : null;
+    if ((a && a.x) !== (STN.ghost && STN.ghost.x) || (a && a.y) !== (STN.ghost && STN.ghost.y)) draw();
+    return;
+  }
+  if (EDIT && !popEl) {
+    const g = editGhost(px, py), h = EDIT.ghost; EDIT.ghost = g; if (g ? !h || g.x !== h.x || g.y !== h.y : h) draw();
+    if (g) { $("tip").classList.add("hidden"); $("cursor").textContent = "Click: a new point in " + g.it.g + (g.z == null ? "" : "  ·  Z " + g.z.toFixed(3)); return; }
+  }
   if (M3.on) {
     CAM = camera(); const i = nearest3(px, py, 9), q = i >= 0 ? rowPoint(i) : null;
-    $("cursor").textContent = i >= 0 ? PLAN.rows[i][0] + "  ·  Z " + PLAN.rows[i][3] : "3D view";
+    $("cursor").textContent = i >= 0 ? PLAN.rows[i][0] + "  ·  Z " + PLAN.rows[i][3] : hint3();
     let ch = (q && (!hover3 || hover3.i !== i)) || (!q && hover3); hover3 = q ? Object.assign(q, {i}) : null;
     if (e.pointerType === "mouse" && UI.tips !== false) {
       const h = i >= 0 ? {k: "pt", it: {L: rowLayer(i)}, row: i} : hit3(px, py);
@@ -11559,8 +13470,8 @@ cv.addEventListener("pointermove", e => {
     return;
   }
   $("cursor").textContent = "E " + fmt(wx(px), 2) + "   N " + fmt(wy(py), 2);
+  if (GRID) { cv.style.cursor = {turn: "grab", move: "move"}[gridHit(px, py, 14)] || ""; return; }
   if (MEAS) { MEAS.cur = measSnap(px, py); if (!MEAS.done) renderMeas(); draw(); return; }
-  if (EDIT && !popEl) { const g = PLAN.can_add ? editGhost(px, py) : null; if ((g && g.it) !== (EDIT.ghost && EDIT.ghost.it) || (g && EDIT.ghost && (g.x !== EDIT.ghost.x))) { EDIT.ghost = g; draw(); } if (g) { $("tip").classList.add("hidden"); return; } }
   if (e.pointerType === "mouse" && UI.tips !== false) {
     const t = hitPlan(px, py, true), changed = (t && t.it) !== (HOV && HOV.it);
     HOV = t; showTip(t, px, py); if (changed) draw();
@@ -11572,34 +13483,39 @@ cv.addEventListener("pointermove", e => {
 cv.addEventListener("pointerup", e => {
   const hadPtr = ptrs.has(e.pointerId);
   ptrs.delete(e.pointerId); cv.classList.remove("dragging");
+  if (GRID && hadPtr && e.button === 0 && (GRID.drag || drag && !moved)) {
+    const r = cv.getBoundingClientRect(), d = GRID.drag; GRID.drag = GRID.snap = null; drag = null;
+    if (d && d.on) draw(); else gridClick(e.clientX - r.left, e.clientY - r.top);
+    return;
+  }
   if (EDRAG && hadPtr) {
     if (EDRAG.on) { editDragDone(); drag = null; return; }
-    const i = EDRAG.row; EDRAG = null; drag = null; closePop(); editId(i); return;
+    const g = EDRAG; EDRAG = null; drag = null; if (g.ghost) insertVertex(g.ghost); else selectRow(g.row, false, "z"); return;
   }
   if (ptrs.size < 2) pinch = null;
+  if (drag && !moved && STN.pick >= 0) {
+    const r = cv.getBoundingClientRect(); drag = null; if (M3.on) CAM = camera();
+    if (e.button === 0) stPickAt(e.clientX - r.left, e.clientY - r.top, e.pointerType === "mouse" ? PICK_R : 30); return;
+  }
   if (drag && !moved && MEAS && !M3.on && e.button === 0) {
     const r = cv.getBoundingClientRect(), c = measSnap(e.clientX - r.left, e.clientY - r.top);
     if (MEAS.done) MEAS = {pts: [], cur: c, done: false};
-    MEAS.pts.push(c); renderMeas(); draw(); drag = null; return;
+    const a = MEAS.pts[0]; drag = null;
+    if (MEAS.limit && MEAS.pts.length > 2 && Math.hypot(sx(a.x) - sx(c.x), sy(a.y) - sy(c.y)) < 10) { measEnd(); return; }     // on the first corner again: closed
+    MEAS.pts.push(c); renderMeas(); draw(); return;
   }
   if (drag && !moved) {
     const r = cv.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top;
-    if (M3.on && EDIT) { CAM = camera(); closePop(); const h = hit3(px, py); if (h) editGeom(h.it); }
-    else if (M3.on) { CAM = camera(); const i = nearest3(px, py, 10); closePop(); if (i >= 0) selectRow(i, false); else { sel = null; draw(); } }
-    else if (EDIT) {
-      closePop(); const g = PLAN.can_add ? editGhost(px, py) : null;
-      if (g) { EDIT.ghost = g; draw(); addVertexAsk(g, px, py); }
-      else { const h = hitPlan(px, py, true); if (h && h.k === "pt") editId(h.row); else if (h) editGeom(h.it); }
-    }
-    else if (STN.pick >= 0) stPickAt(px, py);
-    else clickAt(px, py);
+    if (popStays()) { drag = null; return; }
+    const m = e.pointerType === "mouse", i = EDIT ? editPick(px, py, m ? 9 : 20) : -1, g = EDIT && i < 0 && !e.button && editGhost(px, py, m ? 9 : 18);     // a pop-up was open: the next point at once
+    if (i >= 0) selectRow(i, false, "z"); else if (g) { closePop(); insertVertex(g); } else clickAt(px, py);
   }
   if (drag && moved) saveView();
   drag = null;
 });
+cv.addEventListener("pointercancel", e => { ptrs.delete(e.pointerId); drag = pinch = null; cv.classList.remove("dragging"); });
 cv.addEventListener("pointerleave", () => { hideTip(); HOV3 = null; if (hover) { hover = null; draw(); } });
 cv.addEventListener("pointerdown", () => $("tip").classList.add("hidden"));
-cv.addEventListener("contextmenu", e => { if (MEAS) { e.preventDefault(); measOn(false); } });
 
 function snapBg(px, py, tol) {
   const x = wx(px), y = wy(py), t = tol / V.s, vb = [x - t, y - t, x + t, y + t];
@@ -11608,42 +13524,45 @@ function snapBg(px, py, tol) {
     if (!L.on) continue; const P = PREP[L.id]; if (!P || P.problem) continue;
     for (const f of P.feats) {
       if (!L.subs[f.s] || !L.subs[f.s].on || !inter(f.b, vb)) continue;
-      const arrs = f.t === "A" ? f.c : [f.c];
-      for (const c of arrs) for (let i = 0; i < c.length; i += 2) { const d = (c[i] - x) ** 2 + (c[i + 1] - y) ** 2; if (d < bd) { bd = d; best = [c[i], c[i + 1], L.name + (L.subs.length > 1 ? " · " + L.subs[f.s].name : "")]; } }
+      const A = f.t === "A";
+      (A ? f.c : [f.c]).forEach((c, k) => { for (let i = 0; i < c.length; i += 2) { const d = (c[i] - x) ** 2 + (c[i + 1] - y) ** 2; if (d < bd) { const z = f.t === "P" ? f.z : ((A ? (f.z || [])[k] : f.z) || [])[i / 2]; bd = d; best = [c[i], c[i + 1], L.name + (L.subs.length > 1 ? " · " + L.subs[f.s].name : ""), hasZ(z) ? z : null]; } } });
     }
-    if (P.plan) for (const it of P.plan) { const pts = it.k === "line" ? it.p : [[it.x, it.y]]; for (const q of pts) { const d = (q[0] - x) ** 2 + (q[1] - y) ** 2; if (d < bd) { bd = d; best = [q[0], q[1], L.name]; } } }
+    if (P.plan) for (const it of P.plan) { const pts = it.k === "line" ? it.p : [[it.x, it.y]]; for (const q of pts) { const d = (q[0] - x) ** 2 + (q[1] - y) ** 2; if (d < bd) { bd = d; best = [q[0], q[1], L.name, hasZ(it.k === "line" ? q[2] : it.z) ? (it.k === "line" ? q[2] : it.z) : null]; } } }
   }
   return best;
 }
 function clickAt(px, py) {
   closePop(); hideTip();
-  const x = wx(px), y = wy(py), t = 9 / V.s;
-  let best = -1, bd = t * t;
-  PLAN.rows.forEach((r, i) => {
-    const d = (+r[1] - x) ** 2 + (+r[2] - y) ** 2; if (d < bd && rowVisible(i)) { bd = d; best = i; }
-  });
-  if (best >= 0) { selectRow(best, false); return; }
+  if (M3.on) {
+    CAM = camera(); const i = nearest3(px, py, 10), h = i < 0 && hit3(px, py);
+    if (i >= 0) selectRow(i, false); else if (h) selectGeom(h.it, false, px, py); else { sel = null; draw(); }
+    return;
+  }
   const g = hitPlan(px, py, false);
-  if (g && g.k === "geom") { sel = {line: g.it}; showLinePop(g.it, px, py); showLayerInPanel(g.it.L); renderLayerPanel(); draw(); return; }
+  if (g && g.k === "pt") { selectRow(g.row, false); return; }
+  const at = L => (L || []).find(f => Math.hypot(sx(f.E) - px, sy(f.N) - py) < 9), fx = at(S.settings.fixed), sk = fx ? null : at(S.settings.stake);
+  if (fx || sk) { const f = fx || sk; pick = {x: f.E, y: f.N}; (fx ? showFixPop : showStakePop)(f, px, py); draw(); return; }
+  if (g) { selectGeom(g.it, false, px, py); return; }
   const h = snapBg(px, py, 10);
   if (h) { pick = {x: h[0], y: h[1]}; showPickPop(h, px, py); draw(); return; }
   const inside = hitPlan(px, py, true);
-  if (inside) { sel = {line: inside.it}; showLinePop(inside.it, px, py); showLayerInPanel(inside.it.L); renderLayerPanel(); draw(); return; }
+  if (inside) { selectGeom(inside.it, false, px, py); return; }
   sel = null; pick = null; draw(); highlightRow(); renderLayerPanel();
 }
 // a measured point counts as visible when one of its symbols is on a visible layer (or it has none)
 let ROWVIS = null;
-function rowVisible(i) {
-  if (!HIDDEN.size && !HL.size) return true;
-  if (!ROWVIS || ROWVIS.v !== PLAN.v || ROWVIS.h !== [...HIDDEN].join("|") + "#" + [...HL].join("|")) {
+function rowsVisible() {     // -> a test for rows
+  if (!HIDDEN.size && !HL.size) return () => true;
+  const h = [...HIDDEN].join("|") + "#" + [...HL].join("|");
+  if (!ROWVIS || ROWVIS.v !== PLAN.v || ROWVIS.h !== h) {
     const ok = new Uint8Array(PLAN.rows.length), has = new Uint8Array(PLAN.rows.length);
     for (const it of PLAN.items) {
       const rows = it.k === "line" ? it.rows : [it.row], on = visible(it) && (!HL.size || HL.has(it.L)) && !(it.k === "pt" && it.t === "vertex" && !UI.vertices && it.L === "as4_vertices");
       for (const r of rows) { has[r] = 1; if (on) ok[r] = 1; }
     }
-    ROWVIS = {v: PLAN.v, h: [...HIDDEN].join("|") + "#" + [...HL].join("|"), ok, has};
+    ROWVIS = {v: PLAN.v, h, ok, has};
   }
-  return !ROWVIS.has[i] || !!ROWVIS.ok[i];
+  return i => !ROWVIS.has[i] || !!ROWVIS.ok[i];
 }
 function segD2(x, y, a, b) {
   const dx = b[0] - a[0], dy = b[1] - a[1], l = dx * dx + dy * dy;
@@ -11684,25 +13603,17 @@ let HOV = null, HOVROW = null;
 const m2 = (v) => v >= 100 ? v.toFixed(1) : v.toFixed(2);
 function featRange(f) { const e = PLAN.elev && PLAN.elev[f]; return e ? [e[0], e[1]] : null; }
 function geomFacts(it) {
-  const kind = GKIND(it), rows = it.k === "line" ? it.rows : [it.row], r0 = PLAN.rows[rows[0]];
-  const d = r0 ? parseId(r0[0]) : null, code = r0 ? normCode(r0[4]) : "", fr = d ? featRange(d.f) : null, kv = [];
-  kv.push(["Layer", it.L || "-"]);
-  if (d && String(d.n) !== it.L) kv.push(["Feature", String(d.n)]);
-  kv.push(["Code", code]);
-  if (it.k === "hole") { kv.push(["Diameter", Math.round(it.r * 200) + " cm"]); kv.push(["Z", hasZ(it.z) ? it.z.toFixed(3) : "-"]); }
-  else {
-    kv.push(["Points", String(it.p.length)]);
-    kv.push([it.closed ? "Perimeter" : "Length", m2(it.len) + " m"]);
-    if (it.area) kv.push(["Area", m2(it.area) + " m²"]);
-    kv.push(["Z", it.zr ? it.zr[0].toFixed(3) + (it.zr[1] - it.zr[0] > .0005 ? " – " + it.zr[1].toFixed(3) : "") : "no heights"]);
-  }
-  if (fr) kv.push(["maxH / minH", fr[0].toFixed(3) + " / " + fr[1].toFixed(3)]);
+  const rows = it.k === "line" ? it.rows : [it.row], r0 = PLAN.rows[rows[0]], d = r0 ? parseId(r0[0]) : null, fr = d ? featRange(d.f) : null, z = it.k === "hole" ? hasZ(it.z) && [it.z, it.z] : it.zr, kv = [];
+  if (it.k === "hole") kv.push(["Diameter", Math.round(it.r * 200) + " cm"]);
+  else { kv.push(["Points", String(it.p.length)], [it.closed ? "Perimeter" : "Length", m2(it.len) + " m"]); if (it.area) kv.push(["Area", m2(it.area) + " m²"]); }
+  kv.push(["Max H", z ? z[1].toFixed(3) : "–"]); if (it.k !== "hole") kv.push(["Min H", z ? z[0].toFixed(3) : "–"]);
+  if (fr && z && (Math.abs(fr[0] - z[1]) > .0005 || Math.abs(fr[1] - z[0]) > .0005)) kv.push(["Feature " + d.n + ", H", fr[1].toFixed(3) + " – " + fr[0].toFixed(3)]);
   kv.push(["No.", (rows[0] + 1) + (rows.length > 1 ? " – " + (rows[rows.length - 1] + 1) : "")]);
-  return {kind, kv, db: d ? dbFacts(d.n) : []};
+  return {kind: GKIND(it), kv, code: r0 ? normCode(r0[4]) : "", db: d ? dbFacts(d.n) : []};
 }
 const kvHtml = (kv) => '<div class="kv">' + kv.map(([k, v]) => "<span>" + esc(k) + "</span><b>" + esc(v) + "</b>").join("") + "</div>";
 function tipHtml(h) {
-  if (h.k === "geom") { const f = geomFacts(h.it); return '<h5>' + esc(h.it.g) + '<span class="chip">' + esc(f.kind) + "</span></h5>" + kvHtml(f.kv) + (f.db.length ? '<div class="tip-db">' + kvHtml(f.db.slice(0, 8)) + "</div>" : ""); }
+  if (h.k === "geom") { const f = geomFacts(h.it); return '<h5>' + esc(h.it.g) + '<span class="chip">' + esc(f.kind) + "</span></h5>" + kvHtml([["Layer", h.it.L || "-"], ["Code", f.code]].concat(f.kv)) + (f.db.length ? '<div class="tip-db">' + kvHtml(f.db.slice(0, 8)) + "</div>" : ""); }
   const r = PLAN.rows[h.row], inf = PLAN.info[h.row] || {}, d = inf.id;
   return '<h5>' + esc(r[0]) + '<span class="chip k-' + esc(inf.kind) + '">' + esc(d ? d.shape_name : KIND[inf.kind] || inf.kind) + "</span></h5>" +
     kvHtml([["Layer", h.it.L || "-"], ["Z", r[3]], ["Code", r[4]]].concat(inf.geom ? [["Line / polygon", inf.geom]] : []).concat(MANUAL.has(h.row) ? [["Entered", "by hand"]] : []).concat([["No.", String(h.row + 1)]])) +
@@ -11717,62 +13628,58 @@ function showTip(h, px, py) {
   tip.style.top = Math.min(Math.max(8, py + 16), H - hh - 8) + "px";
 }
 function hideTip() { $("tip").classList.add("hidden"); if (HOV) { HOV = null; draw(); } }
-function selectGeom(it, zoom) {
+function selectGeom(it, zoom, px, py) {     // px, py: where it was clicked, else beside it
   closePop(); sel = {line: it}; pick = null;
   if (zoom) { const b = it.k === "hole" ? [it.x - it.r, it.y - it.r, it.x + it.r, it.y + it.r] : it.b; const pad = Math.max(b[2] - b[0], b[3] - b[1]) * .6 + 1; fit([b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad]); }
-  showLinePop(it, it.k === "hole" ? sx(it.x) : sx((it.b[0] + it.b[2]) / 2), it.k === "hole" ? sy(it.y) : sy(it.b[3]));
-  renderLayerPanel(); draw();
+  if (px == null) [px, py] = it.k === "hole" ? [sx(it.x), sy(it.y)] : [sx((it.b[0] + it.b[2]) / 2), sy(it.b[3])];
+  showLinePop(it, px, py); showLayerInPanel(it.L); renderLayerPanel(); highlightRow(true); draw();
 }
 
 /* ======================= editing: vertices by hand, whole lines and polygons ======================= */
 let EDIT = null;     // {ghost: {it, pos, x, y}}
 function editOn(on) {
   if (on && !PLAN.can_add && !(PLAN.rows || []).length) { toast("Open a survey file first", true); return; }
-  if (on && MEAS) measOn(false);
+  if (on && MEAS) measOn(false); if (GRID) gridEnd(); if (on) freePlan();
   EDIT = on ? {ghost: null} : null; EDRAG = null;
   $("editBtn").classList.toggle("on", !!EDIT); cv.classList.toggle("editing", !!EDIT); renderRows();
   closePop(); hideTip(); draw();
-  if (on) toast((M3.on ? "Edit in 3D: drag a point to move it (it stays at its height unless it snaps). Click a point or a line to correct it."
-                        : PLAN.can_add ? "Edit: drag a point to move it, click on a line or polygon to add a vertex there. Click a point or the inside of a polygon to correct it."
-                                       : "Edit: drag a point to move it, click a point or a line to correct it. Adding vertices works in GSI survey files only.") +
-                 " Snaps to points and lines (Alt: no snapping)." + (HL.size ? " Only points of the highlighted layers." : "") + " Esc ends.");
+  if (on) toast((PLAN.can_add ? "Edit: drag a point to move it, click it to change its values. A click on a line puts a new point there." : "Edit: click a point or a line to change ID and code. In this file format coordinates cannot be changed.") +
+                 (HL.size ? " Only the selected layers." : "") + " Alt: no snapping. Esc ends.");
 }
 $("editBtn").onclick = () => editOn(!EDIT);
-// the place on a line or polygon edge where a vertex would go
-function editGhost(px, py) {
-  const x = wx(px), y = wy(py);
-  for (const it of IDX.pts) { if (visible(it) && (it.x - x) ** 2 + (it.y - y) ** 2 < (8 / V.s) ** 2) return null; }   // on a point: correct it instead
-  let best = null, bd = (10 / V.s) ** 2;
+const project = () => M3.on ? (CAM = camera(), q => p3(q[0], q[1], q[2])) : q => [sx(q[0]), sy(q[1])];     // survey coordinates -> screen, in the plan and in 3D
+// the place on a line or polygon edge where a new point would go (not on a point: that one is moved or changed)
+function editGhost(px, py, r = 9) {
+  if (!PLAN.can_add || editPick(px, py) >= 0) return null;
+  const pr = project(), x = wx(px), y = wy(py), t9 = (r + 1) / V.s; let best = null, bd = r * r;
   for (const it of IDX.lines) {
-    if (!visible(it) || (HL.size && !HL.has(it.L))) continue;
-    const n = it.p.length, segs = n - 1 + (it.closed ? 1 : 0);
-    for (let i = 0; i < segs; i++) {
-      const a = it.p[i], b = it.p[(i + 1) % n], dx = b[0] - a[0], dy = b[1] - a[1], l = dx * dx + dy * dy;
-      let t = l ? ((x - a[0]) * dx + (y - a[1]) * dy) / l : 0; t = Math.max(0.05, Math.min(0.95, t));
-      const qx = a[0] + t * dx, qy = a[1] + t * dy, d = (qx - x) ** 2 + (qy - y) ** 2;
-      if (d < bd) { bd = d; best = {it, pos: i + 1, x: qx, y: qy, a, b, t}; }
+    if (!visible(it) || (HL.size && !HL.has(it.L)) || (!M3.on && (x < it.b[0] - t9 || x > it.b[2] + t9 || y < it.b[1] - t9 || y > it.b[3] + t9))) continue;
+    const n = it.p.length;
+    for (let i = 0; i < n - (it.closed ? 0 : 1); i++) {
+      const a = it.p[i], b = it.p[(i + 1) % n], A = pr(a), B = pr(b); if (!A || !B) continue;
+      const dx = B[0] - A[0], dy = B[1] - A[1], l = dx * dx + dy * dy; let u = l ? ((px - A[0]) * dx + (py - A[1]) * dy) / l : 0; u = Math.max(0, Math.min(1, u));
+      const d = (A[0] + u * dx - px) ** 2 + (A[1] + u * dy - py) ** 2; if (d >= bd) continue;
+      let t = M3.on ? u * A[2] / ((1 - u) * B[2] + u * A[2]) : u; t = Math.max(.03, Math.min(.97, t)); bd = d;     // 3D: the middle on the screen is not the middle of the line
+      best = {it, pos: i + 1, x: a[0] + t * (b[0] - a[0]), y: a[1] + t * (b[1] - a[1]), z: hasZ(a[2]) && hasZ(b[2]) ? a[2] + t * (b[2] - a[2]) : null, a, b};
     }
   }
   return best;
 }
 function drawEdit() {
-  if (EDRAG && !M3.on) { dragPreview(q => [sx(q[0]), sy(q[1])]); return; }
-  if (!EDIT || !EDIT.ghost || M3.on) return;
-  const C = colors(), g = EDIT.ghost;
-  ctx.strokeStyle = C.hl; ctx.lineWidth = 4; ctx.globalAlpha = .5; ctx.beginPath(); ctx.moveTo(sx(g.a[0]), sy(g.a[1])); ctx.lineTo(sx(g.b[0]), sy(g.b[1])); ctx.stroke(); ctx.globalAlpha = 1;
-  const X = sx(g.x), Y = sy(g.y);
+  const pr = project(), g = EDIT && EDIT.ghost; if (EDRAG) { dragPreview(pr); return; }
+  const A = g && pr(g.a), B = g && pr(g.b), G = g && pr([g.x, g.y, g.z]); if (!A || !B || !G) return;
+  const C = colors(), [X, Y] = G;
+  ctx.strokeStyle = C.hl; ctx.lineWidth = 4; ctx.globalAlpha = .5; ctx.beginPath(); ctx.moveTo(A[0], A[1]); ctx.lineTo(B[0], B[1]); ctx.stroke(); ctx.globalAlpha = 1;
   ctx.fillStyle = C.bg; ctx.strokeStyle = C.hl; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(X, Y, 6, 0, 6.3); ctx.fill(); ctx.stroke();
   ctx.beginPath(); ctx.moveTo(X - 3, Y); ctx.lineTo(X + 3, Y); ctx.moveTo(X, Y - 3); ctx.lineTo(X, Y + 3); ctx.stroke();
 }
 /* --- moving points by drag & drop (2D and 3D); snapping to points and lines of every layer --- */
-let EDRAG = null;   // {row, x0, y0, z0, sx, sy, on, cur: {x, y, z, snap, lab}}
-function editPick(px, py) {     // the survey point to move: visible, of a highlighted layer if any, not a station
-  let best = -1, bd = 81;
-  if (M3.on) CAM = camera();
-  PLAN.rows.forEach((r, i) => {
-    if (!rowVisible(i) || (PLAN.src && PLAN.src[i] === "station")) return;
-    const a = M3.on ? p3(+r[1], +r[2], +r[3]) : [sx(+r[1]), sy(+r[2])]; if (!a) return;
-    const d = (a[0] - px) ** 2 + (a[1] - py) ** 2; if (d < bd) { bd = d; best = i; }
+let EDRAG = null;   // {row (-1: a new point, drawn out of the line: ghost), x0, y0, z0, sx, sy, on, cur: {x, y, z, snap, lab}}
+function editPick(px, py, r = 9) {     // the survey point to move: visible, of a highlighted layer if any, not a station
+  let best = -1, bd = r * r; const vis = rowsVisible(), pr = project();
+  PLAN.rows.forEach((q, i) => {
+    const a = pr([+q[1], +q[2], +q[3]]); if (!a) return;
+    const d = (a[0] - px) ** 2 + (a[1] - py) ** 2; if (d < bd && vis(i) && !(PLAN.src && PLAN.src[i] === "station")) { bd = d; best = i; }
   });
   return best;
 }
@@ -11797,11 +13704,13 @@ function bgEach(vb, fn) {   // background data: fn(kind "p"|"s", a, b) with a, b
     }
   }
 }
-function editSnap(px, py, skip) {
+const PICK_R = 16;
+function editSnap(px, py, skip, radius) {     // radius: only given when a known point is picked - then own vertices count too
   const scr = M3.on ? (q) => p3(q[0], q[1], q[2]) : (q) => [sx(q[0]), sy(q[1])];
-  let bp = null, bpd = 100, bs = null, bsd = 64;
-  const x = M3.on ? null : wx(px), y = M3.on ? null : wy(py), t = 12 / V.s, vb = M3.on ? null : [x - t, y - t, x + t, y + t];
-  const tryP = (q, lab) => { const a = scr(q); if (!a) return; const d = (a[0] - px) ** 2 + (a[1] - py) ** 2; if (d < bpd) { bpd = d; bp = {x: q[0], y: q[1], z: q[2], snap: "point", lab}; } };
+  let bp = null, bpd = radius ? radius * radius : 100, bs = null, bsd = 64;
+  const x = M3.on ? null : wx(px), y = M3.on ? null : wy(py), t = Math.max(12, radius || 0) / V.s, vb = M3.on ? null : [x - t, y - t, x + t, y + t];
+  const tryP = (q, lab, fix) => { const a = scr(q); if (!a) return; const d = (a[0] - px) ** 2 + (a[1] - py) ** 2 - (fix ? 36 : 0); if (d < bpd) { bpd = d; bp = {x: q[0], y: q[1], z: q[2], snap: "point", lab, fix}; } };
+  if (radius) for (const f of S.settings.fixed || []) tryP([f.E, f.N, f.H], f.name, true);     // the list wins over measurements of the same point
   const tryS = (qa, qb, lab) => {
     const a = scr(qa), b = scr(qb); if (!a || !b) return;
     const dx = b[0] - a[0], dy = b[1] - a[1], l = dx * dx + dy * dy; let u = l ? ((px - a[0]) * dx + (py - a[1]) * dy) / l : 0; u = Math.max(0, Math.min(1, u));
@@ -11812,9 +13721,10 @@ function editSnap(px, py, skip) {
   for (const it of IDX.lines) {
     if (!visible(it)) continue;
     const n = it.p.length;
+    if (radius) for (let i = 0; i < n; i++) tryP([it.p[i][0], it.p[i][1], hasZ(it.p[i][2]) ? it.p[i][2] : null], (PLAN.rows[it.rows[i]] || [])[0]);
     for (let i = 0; i < n; i++) {
       if (i + 1 >= n && !it.closed) break;
-      const j = (i + 1) % n; if (it.rows[i] === skip || it.rows[j] === skip) continue;
+      const j = (i + 1) % n, h = EDRAG && EDRAG.ghost; if (it.rows[i] === skip || it.rows[j] === skip || h && h.it === it && h.pos === i + 1) continue;
       const a = it.p[i], b = it.p[j]; tryS([a[0], a[1], hasZ(a[2]) ? a[2] : null], [b[0], b[1], hasZ(b[2]) ? b[2] : null], it.g);
     }
   }
@@ -11836,12 +13746,13 @@ function editDragMove(px, py, alt) {
   else if (M3.on) { const q = rayFloor(px, py, g.z0); g.cur = q ? {x: q[0], y: q[1], z: null, snap: null} : g.cur; }
   else g.cur = {x: wx(px), y: wy(py), z: null, snap: null};
   const c = g.cur, zt = c.snap ? (c.z != null ? "Z " + c.z.toFixed(3) + " from " + c.lab : c.lab + " (no height there - Z stays)") : "Z stays " + (hasZ(g.z0) ? g.z0.toFixed(3) : "-");
-  $("cursor").textContent = PLAN.rows[g.row][0] + " → E " + fmt(c.x, 3) + "  N " + fmt(c.y, 3) + "  ·  " + zt;
+  $("cursor").textContent = (g.ghost ? "new point" : PLAN.rows[g.row][0]) + " → E " + fmt(c.x, 3) + "  N " + fmt(c.y, 3) + "  ·  " + zt;
   draw();
 }
 async function editDragDone() {
   const g = EDRAG; EDRAG = null; draw();
   if (!g || !g.cur) return;
+  if (g.ghost) { insertVertex(g.ghost, g.cur); return; }
   try { const j = await api("/api/edit/move", {moves: [{row: g.row, x: g.cur.x, y: g.cur.y, z: g.cur.snap && g.cur.z != null ? g.cur.z : null}]}); toast(j.msg + " · Ctrl+Z undoes it"); }
   catch (e) { toast(e.message, true); }
 }
@@ -11849,7 +13760,8 @@ function dragPreview(project, lineTo) {     // the lines and polygons of the poi
   const g = EDRAG; if (!g || !g.on || !g.cur) return;
   const C = colors(), q = (it, i) => it.rows[i] === g.row ? [g.cur.x, g.cur.y, g.cur.z != null ? g.cur.z : g.z0] : it.p[i];
   ctx.save(); ctx.strokeStyle = C.hl; ctx.lineWidth = 2; ctx.setLineDash([5, 4]); ctx.beginPath();
-  for (const it of IDX.lines) {
+  if (g.ghost) { const c = project([g.cur.x, g.cur.y, g.cur.z != null ? g.cur.z : g.z0]); for (const q of [g.ghost.a, g.ghost.b]) { const A = project(q); if (A && c) { ctx.moveTo(A[0], A[1]); ctx.lineTo(c[0], c[1]); } } }
+  else for (const it of IDX.lines) {
     const k = it.rows.indexOf(g.row); if (k < 0) continue;
     const n = it.p.length;
     for (const i of [k - 1, k]) {
@@ -11867,42 +13779,13 @@ function dragPreview(project, lineTo) {     // the lines and polygons of the poi
   }
   ctx.restore();
 }
-const RXID = /^(\d{4,6})([A-Za-z])(\d{2})(\d{3,6})$/;
-function addVertexAsk(g, px, py) {
-  if (!PLAN.can_add) { toast("Adding vertices works in GSI survey files only", true); return; }
-  const run = g.it.rows, prev = PLAN.rows[run[g.pos - 1]], next = g.pos < run.length ? PLAN.rows[run[g.pos]] : null, m = RXID.exec(prev[0]);
-  if (!m) { toast(prev[0] + " is not an ArchSurv ID", true); return; }
-  const w = m[4].length, seq = +m[4], nid = m[1] + m[2] + m[3] + String(seq + 1).padStart(w, "0");
-  const mn = next && RXID.exec(next[0]), shift = mn && +mn[4] <= seq + 1 ? run.length - g.pos : 0;
-  const za = +prev[3], zb = next ? +next[3] : NaN, z = hasZ(za) && hasZ(zb) ? za + (zb - za) * g.t : (hasZ(za) ? za : zb);
-  const pop = placePop("<h4>Add a vertex</h4>" + kvHtml([["New point", nid], ["Between", prev[0] + (next ? " and " + next[0] : " and the start")], ["E / N", g.x.toFixed(3) + " / " + g.y.toFixed(3)], ["Z", isFinite(z) ? z.toFixed(3) + " (between the neighbours)" : "-"], ["Code", prev[4]]]) +
-    '<div class="hint">Written into the GSI file after ' + esc(prev[0]) + ', marked as entered by hand (input mode 1 in words 81-83).' + (shift ? " The " + shift + " following point" + (shift > 1 ? "s" : "") + " of this " + (g.it.closed ? "polygon" : "line") + " move up by one number." : "") + " Undo takes it back.</div>" +
-    '<div class="btns"><button class="btn" data-a="x">Cancel</button><button class="btn primary" data-a="ok">Add</button></div>', px, py);
-  pop.querySelector('[data-a="x"]').onclick = () => { closePop(); EDIT.ghost = null; draw(); };
-  pop.querySelector('[data-a="ok"]').onclick = async () => {
-    try { const j = await api("/api/edit/addvertex", {run, pos: g.pos, x: g.x, y: g.y}); closePop(); toast(j.msg); EDIT && (EDIT.ghost = null); } catch (e) { toast(e.message, true); }
-  };
-}
-function editGeom(it) {
-  const rows = it.k === "hole" ? [it.row] : it.rows, r0 = PLAN.rows[rows[0]], m = RXID.exec(r0[0]);
-  if (!m) { toast(r0[0] + " is not an ArchSurv ID", true); return; }
-  const name = m[1] + m[2] + m[3], codes = [...new Set(rows.map(r => PLAN.rows[r][4]))];
-  modal("<h3>Correct " + esc(GKIND(it)) + " " + esc(it.g) + "</h3>" +
-    '<label class="f">Name (feature, letter, shape type)<input type="text" id="gName" class="mono" style="font-size:18px;height:42px" value="' + esc(name) + '"></label><div class="hint" id="gHint"></div>' +
-    '<label class="f">Code<input type="text" id="gCode" class="mono" style="font-size:16px;height:38px" value="' + esc(codes.length === 1 && codes[0].replace(/-/g, "") ? codes[0] : "") + '" placeholder="' + esc(codes.length > 1 ? "now: " + codes.join(", ") : "no code") + '"></label>' +
-    '<div class="hint">For all ' + rows.length + " point" + (rows.length > 1 ? "s" : "") + " of this " + esc(GKIND(it)) + ", in the survey file; their numbers stay." + (it.g !== name && it.k !== "hole" ? " In the plan this run is called " + esc(it.g) + " (the next free letter), its points are " + esc(name) + "…" : "") + " Undo takes it back as one step.</div>" +
-    '<div class="btns"><button class="btn" id="mCancel">Cancel</button><button class="btn primary" id="mOk">Save</button></div>');
-  const inp = $("gName"), hint = () => { $("gHint").textContent = describeId(inp.value.trim() + "001").replace(/ · no\.? ?1\b.*$/, ""); };
-  inp.oninput = hint; hint(); inp.focus(); inp.select();
-  [inp, $("gCode")].forEach(x => x.onkeydown = e => { if (e.key === "Enter") $("mOk").click(); if (e.key === "Escape") closeModal(); });
-  $("mCancel").onclick = closeModal;
-  $("mOk").onclick = async () => {
-    const body = {rows}, nn = inp.value.trim(), cc = $("gCode").value.trim();
-    if (nn && nn !== name) body.name = nn;
-    if (cc && !(codes.length === 1 && codes[0] === cc)) body.code = cc;
-    if (!body.name && !body.code) { closeModal(); return; }
-    try { const j = await api("/api/edit/geom", body); closeModal(); closePop(); toast(j.msg); } catch (e) { toast(e.message, true); }
-  };
+/* --- a new point in a line or polygon: a click on the line, or drawn out of it --- */
+async function insertVertex(g, at) {     // at: where it was dropped (with the height of what it snapped to), else on the line
+  const q = at || g; if (EDIT) EDIT.ghost = null; $("cursor").textContent = "";
+  try {
+    const j = await api("/api/edit/addvertex", {run: g.it.rows, pos: g.pos, x: q.x, y: q.y, z: at ? (at.snap && at.z != null ? at.z : null) : g.z});
+    toast(j.msg + " · Ctrl+Z undoes it"); await loadPlan(); if (EDIT) selectRow(j.row, false, "z");
+  } catch (e) { toast(e.message, true); }
 }
 
 /* ======================= measuring: distances, heights, areas ======================= */
@@ -11913,15 +13796,20 @@ function measSnap(px, py) {
   PLAN.rows.forEach((r, i) => { const d = (+r[1] - x) ** 2 + (+r[2] - y) ** 2; if (d < bd) { bd = d; best = {x: +r[1], y: +r[2], z: hasZ(+r[3]) ? +r[3] : null, lab: r[0]}; } });
   if (best) return best;
   const h = snapBg(px, py, 9);
-  return h ? {x: h[0], y: h[1], z: null, lab: h[2]} : {x, y, z: null, lab: null};
+  return h ? {x: h[0], y: h[1], z: h[3], lab: h[2]} : {x, y, z: null, lab: null};
 }
-function measOn(on) {
+function measOn(on, limit) {     // limit: the corners of the limit of the excavation are drawn, else the ruler
+  if (PRN) printBar(false); if (GRID) gridEnd(); if (on) freePlan();
   if (on && M3.on) set3d(false);
   if (on && EDIT) editOn(false);
-  MEAS = on ? {pts: [], cur: null, done: false} : null; cv.style.cursor = "";
-  $("measBtn").classList.toggle("on", !!MEAS); cv.classList.toggle("measuring", !!MEAS);
+  MEAS = on ? {pts: [], cur: null, done: false, limit: !!limit} : null; cv.style.cursor = "";
+  $("measBtn").classList.toggle("on", !!MEAS && !limit); cv.classList.toggle("measuring", !!MEAS); $("mapbox").classList.toggle("placing", !!MEAS && !!limit);
   closePop(); hideTip(); renderMeas(); draw();
-  if (on) toast("Measure: click points (they snap to measured points and plan corners). Double-click or Enter ends, Backspace removes the last point, Esc closes.");
+}
+function measUndo() { MEAS.pts.pop(); MEAS.done = false; renderMeas(); draw(); }
+function measEnd() {     // the last point is there: the ruler shows the result, the limit is set
+  if (MEAS.limit) { const p = MEAS.pts.map(q => [q.x, q.y]); if (p.length < 3) { toast("The limit needs at least three corners", true); return; } measOn(false); setLimit(p); return; }
+  MEAS.done = true; renderMeas(); draw();
 }
 function measStats() {
   const p = MEAS.pts.slice(); if (!MEAS.done && MEAS.cur && p.length) p.push(MEAS.cur);
@@ -11934,20 +13822,26 @@ function measStats() {
   const dz = p.length > 1 && p[0].z != null && p[p.length - 1].z != null ? p[p.length - 1].z - p[0].z : null;
   return {p, d2, d3: all3 && p.length > 1 ? d3 : null, area, dz};
 }
+function toolBar(html, btns) {     // the bar at the bottom of the plan: [text, function, {a: name, primary, off, title}]
+  const box = $("measBox"); box.classList.toggle("hidden", !html); box.innerHTML = html ? "<span>" + html + "</span>" : "";
+  for (const [t, f, o = {}] of (btns || []).filter(Boolean)) {
+    const b = document.createElement("button"); b.className = "btn" + (o.primary ? " primary" : ""); b.textContent = t; b.disabled = !!o.off; b.title = o.title || ""; b.onclick = f; if (o.a) b.dataset.a = o.a; box.appendChild(b);
+  }
+}
 function renderMeas() {
-  const box = $("measBox");
-  if (!MEAS) { box.classList.add("hidden"); return; }
-  box.classList.remove("hidden");
-  const st = measStats();
-  if (st.p.length < 2) { box.innerHTML = "<span>Click the first point" + (st.p.length ? ", then the next" : "") + '.</span><button class="mini" id="measX">Close</button>'; $("measX").onclick = () => measOn(false); return; }
+  if (!MEAS) { toolBar(""); return; }
+  const st = measStats(), n = MEAS.pts.length, undo = ["Undo point", measUndo, {a: "undo", off: !n, title: "Backspace"}];
+  if (MEAS.limit) {
+    toolBar(n ? "Limit: <b>" + n + "</b> corner" + (n > 1 ? "s" : "") + (n < 3 ? ", at least three" : " · double-click also ends") : "Limit: click its corners", [undo, ["Cancel", () => measOn(false), {a: "x", title: "Esc"}], ["Done", measEnd, {a: "ok", primary: true, off: n < 3, title: "Enter or double-click"}]]);
+    return;
+  }
+  const end = ["End ruler", () => measOn(false), {a: "x", title: "Esc"}];
+  if (st.p.length < 2) { toolBar(n ? "Ruler: click the next point" : "Ruler: click the first point", [end]); return; }
   const parts = ["Distance <b>" + st.d2.toFixed(3) + " m</b>" + (st.p.length > 2 ? " (" + (st.p.length - 1) + " segments)" : "")];
   if (st.d3 != null && Math.abs(st.d3 - st.d2) > .0005) parts.push("slope <b>" + st.d3.toFixed(3) + " m</b>");
   if (st.dz != null) parts.push("ΔZ <b>" + (st.dz >= 0 ? "+" : "") + st.dz.toFixed(3) + " m</b>");
   if (st.p.length > 2) parts.push("area (closed) <b>" + m2(st.area) + " m²</b>");
-  box.innerHTML = "<span>" + parts.join(" · ") + '</span><button class="mini" id="measCopy">Copy</button><button class="mini" id="measNew">New</button><button class="mini" id="measX">Close</button>';
-  $("measCopy").onclick = () => copy(box.querySelector("span").textContent);
-  $("measNew").onclick = () => { MEAS = {pts: [], cur: null, done: false}; renderMeas(); draw(); };
-  $("measX").onclick = () => measOn(false);
+  toolBar(parts.join(" · "), MEAS.done ? [["New", () => measOn(true), {a: "new"}], end] : [undo, ["Finish", measEnd, {a: "ok", off: n < 2, title: "Enter or double-click"}], end]);
 }
 function drawMeas() {
   if (!MEAS) return;
@@ -11968,19 +13862,30 @@ function drawMeas() {
   ctx.restore();
 }
 $("measBtn").onclick = () => measOn(!MEAS);
-function setTips(on) { UI.tips = on; $("tipBtn").classList.toggle("on", on); if (!on) { $("tip").classList.add("hidden"); HOV = null; HOV3 = null; } saveView(); draw(); toast(on ? "Information on hover: on" : "Information on hover: off"); }
-$("tipBtn").onclick = () => setTips(UI.tips === false);
+function setTips(on) { UI.tips = on; if (!on) { $("tip").classList.add("hidden"); HOV = null; HOV3 = null; } saveView(); draw(); }
+/* ---- what the plan shows ---- */
+const VIEWS = [["flabels", "Feature numbers"], ["glabels", "Names of lines and polygons"], ["labels", "Point labels"], ["vertices", "Vertices"], ["grid", "Grid"], ["tips", "Information on hover"], ["follow", "Follow the last measurement"]];
+function viewPop() {
+  if (popEl && popEl.view) { closePop(); return; }
+  const q = $("viewBtn").getBoundingClientRect(), m = $("mapbox").getBoundingClientRect();
+  const pop = placePop('<h5>Show</h5>' + VIEWS.map(([k, t]) => '<label class="toggle"><span>' + t + '</span><input type="checkbox" data-ui="' + k + '"' + (UI[k] === false || !UI[k] ? "" : " checked") + "></label>").join("") + '<button class="btn" data-a="all">Zoom to survey and all data</button>', q.left - m.left - 278, q.top - m.top);
+  pop.view = true; pop.style.width = "256px";
+  pop.onchange = e => { const k = e.target.dataset.ui, on = e.target.checked; if (k === "tips") setTips(on); else { UI[k] = on; saveView(); draw(); } };
+  pop.querySelector('[data-a="all"]').onclick = zoomAll;
+}
+$("viewBtn").onclick = viewPop;
 cv.addEventListener("dblclick", e => {
   if (!MEAS) return; e.preventDefault();
   const p = MEAS.pts; if (p.length > 1 && p[p.length - 1].x === p[p.length - 2].x && p[p.length - 1].y === p[p.length - 2].y) p.pop();
-  MEAS.done = true; renderMeas(); draw();
+  measEnd();
 });
 
 /* ======================= popovers and editing ======================= */
 let popEl = null;
-function closePop() { if (popEl) { popEl.remove(); popEl = null; } }
+function closePop() { closeMenu(); if (popEl) { popEl.remove(); popEl = null; } }
+function freePlan() { if (UI.side && matchMedia("(max-width:760px)").matches) { UI.side = false; renderTools(); } }     // there the panel lies over the plan
 function placePop(html, px, py) {
-  closePop();
+  closePop(); freePlan();
   const d = document.createElement("div"); d.className = "pop"; d.innerHTML = '<button class="mini x" title="Close">✕</button>' + html;
   $("mapbox").appendChild(d);
   const w = d.offsetWidth, h = d.offsetHeight;
@@ -11988,6 +13893,8 @@ function placePop(html, px, py) {
   d.querySelector(".x").onclick = () => { closePop(); sel = null; pick = null; draw(); highlightRow(); };
   popEl = d; return d;
 }
+const DOTS = '<button class="btn dots" data-a="more" title="More">⋯</button>';
+function popDo(pop, acts) { for (const a in acts) { const b = pop.querySelector('[data-a="' + a + '"]'); if (b) b.onclick = () => acts[a](b); } }
 const KIND = {point: "Point", line: "Line vertex", polygon: "Polygon vertex", posthole: "Posthole", station: "Station", other: "Not ArchSurv"};
 const PTYPE = {height: "Height", find: "Find", sample: "Sample", marker: "3D marker", fixed: "Fixed point", nail: "Section nail", station: "Station", other: "Not ArchSurv"};
 // the type of a measured point, named and coloured as its symbol (AS4CAD colours when chosen)
@@ -12007,67 +13914,186 @@ function typeTag(i, inf) {
   }
   return '<span class="tag k-' + esc(inf.kind) + '">' + esc(KIND[inf.kind] || inf.kind || "") + "</span>" + man;
 }
-function selectRow(i, center) {
+/* ---- one pop-up for everything that is measured: what it is, and with the switch on fields to change it ----
+   o: title, chips, rows [name, value, key of what can be changed, value to change, placeholder], more, first (field), idText, save(changes), btns, acts, again (drawn anew when the plan has changed) */
+function infoPop(o, px, py, field, on) {
+  const ed = !!o.save && (on != null ? on : !!(field || EDIT || UI.popedit)), was = {};
+  const kv = o.rows.map(([name, v, key, val, ph]) => {
+    if (!ed || !key) return key === "id" ? "" : "<span>" + esc(name) + "</span><b>" + esc(v) + "</b>";
+    was[key] = String(val == null ? v : val);
+    return "<span>" + esc(name) + '</span><input type="text" class="mono" data-e="' + key + '" autocomplete="off" spellcheck="false"' + (/^[xyz]$/.test(key) ? ' inputmode="decimal"' : "") + ' value="' + esc(was[key]) + '" placeholder="' + esc(ph || "") + '">' + (key === "id" ? '<i data-a="idh">' + esc(o.idText(was.id)) + "</i>" : "");
+  }).join("");
+  const pop = placePop('<div class="pop-h"><h4>' + esc(o.title) + "</h4>" + (o.save ? '<label class="toggle" title="Change the values"><span>Edit</span><input type="checkbox" data-a="sw"' + (ed ? " checked" : "") + "></label>" : "") + '</div><div class="chips">' + o.chips + '</div><div class="kv' + (ed ? " ed" : "") + '">' + kv + "</div>" + (o.more || "") +
+    (ed ? '<button class="btn primary" data-a="save" disabled>Save</button>' : "") + '<div class="btns">' + o.btns + DOTS + "</div>", px, py);
+  popDo(pop, o.acts); pop.again = o.again;
+  if (!o.save) return;
+  const F = [...pop.querySelectorAll("[data-e]")], sv = pop.querySelector('[data-a="save"]'), idh = pop.querySelector('[data-a="idh"]'), sw = pop.querySelector('[data-a="sw"]');
+  const changes = () => Object.fromEntries(F.filter(x => x.value.trim() !== was[x.dataset.e]).map(x => [x.dataset.e, x.value.trim()]));
+  sw.onchange = () => { UI.popedit = sw.checked; saveView(); infoPop(o, px, py, null, sw.checked); };
+  if (!ed) return;
+  const look = () => { if (idh) idh.textContent = o.idText(F[0].value.trim()); sv.disabled = !pop.dirty(); };
+  pop.dirty = () => Object.keys(changes()).length > 0; pop.oninput = look; look();
+  sv.onclick = async () => { sv.disabled = true; try { const j = await o.save(changes()); closePop(); toast(j.msg + " · Ctrl+Z undoes it"); } catch (e) { toast(e.message, true); look(); } };
+  pop.onkeydown = e => { if (e.key === "Enter" && e.target.dataset.e && !sv.disabled) sv.click(); };
+  const f = F.find(x => x.dataset.e === (field || o.first)); if (f && !matchMedia("(pointer:coarse)").matches) { f.focus({preventScroll: true}); f.select(); }
+}
+// a pop-up with values that are not saved stays when somebody clicks beside it
+function popStays() {
+  if (!popEl || !popEl.dirty || !popEl.dirty()) return false;
+  toast("Save the changes first, or close them with ✕", true); popEl.querySelector('[data-a="save"]').focus(); return true;
+}
+function selectRow(i, center, field, scroll = true) {     // field: open with the fields, this one first
+  const r = PLAN.rows[i]; if (!r) return;
   sel = {row: i}; pick = null;
-  const r = PLAN.rows[i], inf = PLAN.info[i] || {}, d = inf.id;
+  const inf = PLAN.info[i] || {}, d = inf.id, ro = PLAN.editable === false, own = inf.kind !== "station", mv = own && PLAN.can_add, L = rowLayer(i), line = inf.geom && IDX.lines.find(x => x.g === inf.geom);
   if (center && !M3.on) { V.cx = +r[1]; V.cy = +r[2]; if (V.s < 30) V.s = 60; saveView(); }
-  draw(); highlightRow(true);
+  draw(); highlightRow(scroll);
   let px = sx(+r[1]), py = sy(+r[2]);
   if (M3.on) { CAM = camera(); const a = p3(+r[1], +r[2], +r[3]); if (a) { px = a[0]; py = a[1]; } }
-  const pop = placePop("<h4>" + esc(r[0]) + "</h4>" +
-    '<div class="chips"><span class="chip k-' + esc(inf.kind) + '">' + esc(d ? d.shape_name : KIND[inf.kind] || inf.kind) + "</span>" + (inf.geom ? '<span class="chip">' + esc(inf.geom) + "</span>" : "") + (rowLayer(i) ? '<span class="chip">Layer <b>' + esc(rowLayer(i)) + "</b></span>" : "") + "</div>" +
-    '<div class="kv"><span>X / E</span><b>' + esc(r[1]) + "</b><span>Y / N</span><b>" + esc(r[2]) + "</b><span>Z / H</span><b>" + esc(r[3]) + "</b><span>Code</span><b>" + esc(r[4]) + "</b><span>No.</span><b>" + (i + 1) + "</b></div>" +
-    (inf.notes && inf.notes.length ? '<div class="hint">' + esc(inf.notes.join(" · ")) + "</div>" : "") +
-    (PLAN.editable === false ? '<div class="hint">IDX files are read only here.</div>' :
-    '<div class="btns"><button class="btn" data-a="edit">Correct</button>' + (inf.kind === "station" ? "" : '<button class="btn danger" data-a="del">Discard</button>') + "</div>") +
-    '<button class="mini" data-a="copy" style="align-self:flex-start">Copy coordinates</button>', px, py);
-  const be = pop.querySelector('[data-a="edit"]'), bd = pop.querySelector('[data-a="del"]');
-  if (be) be.onclick = () => editId(i);
-  if (bd) bd.onclick = () => discard(i);
-  pop.querySelector('[data-a="copy"]').onclick = () => copy(r[1] + " " + r[2] + " " + r[3]);
+  infoPop({title: r[0], first: mv ? "z" : "id", idText: describeId, again: () => { const q = PLAN.rows[i]; if (!q || q[0] !== r[0]) closePop(); else if (q.join() !== r.join()) selectRow(i, false, "", false); },
+    chips: '<span class="chip k-' + esc(inf.kind) + '">' + esc(d ? d.shape_name : KIND[inf.kind] || inf.kind) + "</span>" + (line ? '<button class="chip" data-a="line" title="The whole ' + GKIND(line) + '">' + esc(inf.geom) + " ›</button>" : "") + (L && L !== "as4_vertices" ? '<span class="chip">Layer <b>' + esc(L) + "</b></span>" : "") + (MANUAL.has(i) ? '<span class="tag man" title="entered by hand">hand</span>' : ""),
+    rows: [["Point ID", r[0], "id"], ["X / E", r[1], mv && "x"], ["Y / N", r[2], mv && "y"], ["Z / H", r[3], mv && "z"], ["Code", r[4], "code", r[4].replace(/-/g, "") ? r[4] : "", "no code"], ["No.", i + 1]],
+    more: (inf.notes && inf.notes.length ? '<div class="hint">' + esc(inf.notes.join(" · ")) + "</div>" : "") + (ro ? '<div class="hint">IDX files are read only here.</div>' : !mv && own ? '<div class="hint">Coordinates can be changed in GSI files, point lists and text files only.</div>' : ""),
+    save: ro ? null : c => api("/api/edit", Object.assign({row: i, was: r}, c)),
+    btns: (d ? '<button class="btn" data-a="sh">Feature sheet</button>' : "") + (!ro && own ? '<button class="btn danger" data-a="del">Discard</button>' : ""),
+    acts: {line: () => selectGeom(line, false, px, py), sh: () => openSheet(d.feature), del: () => discard(i), more: b => openMenu(b, [["Copy coordinates", () => copy(r[1] + " " + r[2] + " " + r[3])], !ro && own && ["Reflector height…", () => heightDialog(i), {a: "hr"}],
+      ["Stake out", () => stakeAdd({name: r[0], E: +r[1], N: +r[2], H: +r[3]}, true), {a: "stk"}], ["Fixed point…", () => fixDialog({name: r[0], E: +r[1], N: +r[2], H: hasZ(+r[3]) ? +r[3] : null}), {a: "fix"}]])}}, px, py, field);
 }
-function showLinePop(it, px, py) {
-  const f = geomFacts(it);
-  const pop = placePop("<h4>" + esc(it.g) + '</h4><div class="chips"><span class="chip">' + esc(f.kind) + "</span></div>" + kvHtml(f.kv) + (f.db.length ? '<div class="tip-db">' + kvHtml(f.db) + "</div>" : "") +
-    '<div class="btns"><button class="btn" data-a="ed">Correct</button><button class="btn" data-a="hl">Highlight layer</button><button class="btn" data-a="z">Zoom</button></div>' +
-    '<div class="hint">' + (it.k === "hole" ? "Tap its centre to correct the point." : "Tap a vertex to correct its point ID or code.") + "</div>" +
-    '<button class="mini" data-a="c" style="align-self:flex-start">Copy name</button>', px, py);
-  pop.querySelector('[data-a="hl"]').onclick = () => { HL.clear(); HL.add(it.L); renderLayerPanel(); draw(); };
-  pop.querySelector('[data-a="ed"]').onclick = () => editGeom(it);
-  pop.querySelector('[data-a="z"]').onclick = () => selectGeom(it, true);
-  pop.querySelector('[data-a="c"]').onclick = () => copy(it.g);
+function showLinePop(it, px, py, field) {
+  const f = geomFacts(it), rows = it.k === "hole" ? [it.row] : it.rows, m = RX_ID.exec(PLAN.rows[rows[0]][0]), name = m ? m[1] + m[2] + m[3] : it.g, key = L => L.map(r => PLAN.rows[r].join()).join(), was = key(rows), codes = [...new Set(rows.map(r => normCode(PLAN.rows[r][4])))], one = codes.length === 1, ro = PLAN.editable === false || !m;
+  infoPop({title: it.g, first: "id", idText: v => describeId(v + "001").replace(/ · no\.? ?1\b.*$/, ""), again: () => { const q = PLAN.items.find(x => x.k === it.k && x.g === it.g && (x.k === "line" || x.row === it.row)); if (!q) closePop(); else if (key(q.rows || [q.row]) !== was) showLinePop(q, px, py); },
+    chips: '<span class="chip k-' + (it.k === "hole" ? "posthole" : it.closed ? "polygon" : "line") + '">' + esc(f.kind[0].toUpperCase() + f.kind.slice(1)) + "</span>" + (it.L ? '<span class="chip">Layer <b>' + esc(it.L) + "</b></span>" : ""),
+    rows: [["Name", name, "id"], ["Code", codes.join(", "), "code", one && codes[0] !== "---" ? codes[0] : "", one ? "no code" : "now " + codes.join(", ")]].concat(f.kv),
+    more: (it.k !== "hole" && it.g !== name ? '<div class="hint">Its points are ' + esc(name) + "…: the name was used before, so in the plan this one is called " + esc(it.g) + ".</div>" : "") + (f.db.length ? '<div class="tip-db">' + kvHtml(f.db) + "</div>" : ""),
+    save: ro ? null : c => api("/api/edit/geom", Object.assign({rows}, "id" in c ? {name: c.id} : {}, "code" in c ? {code: c.code} : {})),
+    btns: '<button class="btn" data-a="sh">Feature sheet</button>' + (ro ? "" : '<button class="btn danger" data-a="del">Delete…</button>'),
+    acts: {sh: () => openSheet(m ? m[1] : it.f), del: () => deleteAsk([it], f.kind + " " + it.g), more: b => openMenu(b, [["Zoom to it", () => selectGeom(it, true)], ["Select its layer", () => { HL.clear(); HL.add(it.L); renderLayerPanel(); draw(); }, {a: "hl"}], ["Copy its name", () => copy(it.g)],
+      it.closed && ["Limit of the excavation", () => { closePop(); setLimit(it.p); }, {a: "lim"}]])}}, px, py, field);
 }
 function showPickPop(h, px, py) {
-  const pop = placePop('<div class="hint" style="margin-right:18px">' + esc(h[2]) + "</div>" + '<div class="kv"><span>E</span><b>' + fmt(h[0]) + "</b><span>N</span><b>" + fmt(h[1]) + "</b></div>" +
-    '<div class="btns"><button class="btn" data-a="e">Copy E</button><button class="btn" data-a="n">Copy N</button><button class="btn" data-a="b">Copy both</button></div>', px, py);
-  pop.querySelector('[data-a="e"]').onclick = () => copy(fmt(h[0]));
-  pop.querySelector('[data-a="n"]').onclick = () => copy(fmt(h[1]));
-  pop.querySelector('[data-a="b"]').onclick = () => copy(fmt(h[0]) + " " + fmt(h[1]));
+  const all = [h[0], h[1]].concat(h[3] == null ? [] : [h[3]]).map(v => fmt(v)).join(" ");
+  const pop = placePop('<div class="pop-h"><h5>Point of a plan</h5></div><div class="chips"><span class="chip">' + esc(h[2]) + "</span></div>" + kvHtml([["X / E", fmt(h[0])], ["Y / N", fmt(h[1])], ["Z / H", h[3] == null ? "–" : fmt(h[3])]]) +
+    '<div class="btns"><button class="btn" data-a="fix">Fixed point…</button><button class="btn" data-a="stk">Stake out</button>' + DOTS + "</div>", px, py);
+  popDo(pop, {fix: () => fixDialog({name: "", E: h[0], N: h[1], H: h[3]}), stk: () => stakeAdd({name: "", E: h[0], N: h[1], H: h[3]}, true), more: b => openMenu(b, [["Copy coordinates", () => copy(all), {a: "b"}], ["Copy E", () => copy(fmt(h[0]))], ["Copy N", () => copy(fmt(h[1]))]])});
 }
-function modal(html) { $("modal").innerHTML = html; $("veil").classList.add("on"); }
-function closeModal() { $("veil").classList.remove("on"); }
-$("veil").addEventListener("click", e => { if (e.target === $("veil")) closeModal(); });
-function editId(i, focusCode) {
-  const r = PLAN.rows[i];
-  if (PLAN.editable === false) { toast("This file is read only here (IDX)", true); return; }
-  modal("<h3>Correct measurement</h3><div class=\"hint\">Measurement no. " + (i + 1) + " · " + esc(r[1]) + " / " + esc(r[2]) + " / " + esc(r[3]) + "</div>" +
-    '<label class="f">Point ID<input type="text" id="newId" class="mono" style="font-size:18px;height:42px" value="' + esc(r[0]) + '"></label><div class="hint" id="idHint"></div>' +
-    '<label class="f">Code<input type="text" id="newCode" class="mono" style="font-size:16px;height:38px" value="' + esc(r[4].replace(/-/g, "") ? r[4] : "") + '" placeholder="no code"></label>' +
-    '<div class="hint">The survey file is changed' + (S.dataset && S.dataset.kind === "gsi" ? " (point ID in word 11, code in word 71 of the measurement)" : "") + '. Undo is possible as long as AS4Field is open.</div>' +
-    '<div class="btns"><button class="btn" id="mCancel">Cancel</button><button class="btn primary" id="mOk">Save</button></div>');
-  const inp = $("newId"), cod = $("newCode"), f = focusCode ? cod : inp; f.focus(); f.select();
-  const hint = () => { $("idHint").textContent = describeId(inp.value.trim()); };
-  inp.oninput = hint; hint();
-  [inp, cod].forEach(x => x.onkeydown = e => { if (e.key === "Enter") $("mOk").click(); if (e.key === "Escape") closeModal(); });
+/* ======================= fixed points ======================= */
+const FIXPICK = 1e6;     // STN.pick while a fixed point is picked in the plan
+const fixTxt = f => fmt(f.E) + " " + fmt(f.N) + (f.H == null ? "" : " " + fmt(f.H));
+function renderFixed() {
+  const L = S.settings.fixed || [];
+  $("fixList").innerHTML = L.map((f, i) => '<div data-i="' + i + '" title="' + esc((f.note ? f.note + " · " : "") + fixTxt(f)) + '"><b>' + esc(f.name) + "</b><span>" + fixTxt(f) + "</span></div>").join("");
+}
+function setFixed(L) { saveSetting("fixed", L); if (UI.tab === "station") renderStation(); }
+$("fixList").onclick = e => {
+  const d = e.target.closest("[data-i]"); if (!d) return; const f = S.settings.fixed[+d.dataset.i];
+  if (M3.on) { fixDialog(f); return; }
+  pick = {x: f.E, y: f.N}; V.cx = f.E; V.cy = f.N; if (V.s < 30) V.s = 60; saveView(); draw(); showFixPop(f, W / 2, H / 2);
+};
+function fixDialog(f) {     // a point of the list to change, or a new one
+  closePop();
+  const L = S.settings.fixed || [], old = L.includes(f) ? f : null, v = x => x == null ? "" : typeof x === "number" ? String(+x.toFixed(4)) : esc(x);
+  modal("<h3>" + (old ? "Fixed point" : "New fixed point") + '</h3><label class="f">Name<input type="text" id="fxName" class="mono" maxlength="40" value="' + v(f.name) + '"></label>' +
+    '<div class="row"><label class="f">E<input type="text" inputmode="decimal" id="fxE" class="mono" value="' + v(f.E) + '"></label><label class="f">N<input type="text" inputmode="decimal" id="fxN" class="mono" value="' + v(f.N) + '"></label></div>' +
+    '<div class="row"><label class="f">H<input type="text" inputmode="decimal" id="fxH" class="mono" placeholder="none" value="' + v(f.H) + '"></label><label class="f" style="flex:2">Note<input type="text" id="fxNote" value="' + v(f.note) + '"></label></div>' +
+    '<div class="hint" id="fxHint"></div><div class="btns"><button class="btn" id="mCancel">Cancel</button><button class="btn primary" id="mOk">Save</button></div>');
+  const same = () => L.find(x => x !== old && x.name === $("fxName").value.trim());
+  const hint = () => {
+    const s = same(), E = stNum($("fxE").value), N = stNum($("fxN").value);
+    $("fxHint").textContent = s ? s.name + " is in the list already: " + fixTxt(s) + (E != null && N != null && !Number.isNaN(E + N) ? " (" + Math.hypot(s.E - E, s.N - N).toFixed(3) + " m away)" : "") + ". It is replaced." : "";
+    $("mOk").textContent = s ? "Replace" : "Save";
+  };
+  $("modal").querySelectorAll("input").forEach(x => { x.oninput = hint; x.onkeydown = e => { if (e.key === "Enter") $("mOk").click(); }; });
+  hint(); if (!f.name) $("fxName").focus();
   $("mCancel").onclick = closeModal;
-  $("mOk").onclick = async () => {
-    const id = inp.value.trim(), code = cod.value.trim(), body = {row: i};
-    if (id !== r[0]) body.id = id;
-    if (code && code !== r[4]) body.code = code;
-    if (!("id" in body) && !("code" in body)) { closeModal(); return; }
-    try { const j = await api("/api/edit", body); closeModal(); closePop(); toast(j.msg); } catch (e) { toast(e.message, true); }
+  $("mOk").onclick = () => {
+    const n = {name: $("fxName").value.trim(), E: stNum($("fxE").value), N: stNum($("fxN").value), H: stNum($("fxH").value), note: $("fxNote").value.trim()};
+    if (!n.name) { toast("The point needs a name", true); return; }
+    if (n.E == null || n.N == null || Number.isNaN(n.E) || Number.isNaN(n.N) || Number.isNaN(n.H)) { toast("E and N as numbers, H as a number or empty", true); return; }
+    const s = same(), M = L.filter(x => x !== s); if (old) M[M.indexOf(old)] = n; else M.push(n);
+    setFixed(M); closeModal(); toast(n.name + " is a fixed point");
   };
 }
+function showFixPop(f, px, py) {
+  const pop = placePop("<h4>" + esc(f.name) + '</h4><div class="chips"><span class="chip">Fixed point</span></div><div class="kv"><span>X / E</span><b>' + fmt(f.E) + "</b><span>Y / N</span><b>" + fmt(f.N) + "</b><span>Z / H</span><b>" + (f.H == null ? "–" : fmt(f.H)) + "</b></div>" +
+    (f.note ? '<div class="hint">' + esc(f.note) + "</div>" : "") + '<div class="btns"><button class="btn" data-a="ed">Change</button><button class="btn" data-a="stk">Stake out</button>' + DOTS + "</div>", px, py);
+  popDo(pop, {ed: () => fixDialog(f), stk: () => stakeAdd(f, true), more: b => openMenu(b, [["Copy coordinates", () => copy(fixTxt(f))],
+    ["Remove", () => { setFixed(S.settings.fixed.filter(x => x.name !== f.name)); closePop(); pick = null; draw(); toast(f.name + " removed from the list"); }, {a: "del", danger: true}]])});
+}
+$("fixAdd").onclick = () => fixDialog({});
+$("fixPick").onclick = () => stPick(STN.pick === FIXPICK ? -1 : FIXPICK);
+$("fixMore").onclick = e => openMenu(e.currentTarget, [["From a file…", fixImport, {a: "file"}], ["Save as CSV", async () => { try { toast("Saved: " + (await api("/api/fixed/save", {})).path); } catch (er) { toast(er.message, true); } }, {a: "save", off: !(S.settings.fixed || []).length}]]);
+async function fixImport() {
+  let j; try { j = await api("/api/fixed/import", {}); } catch (e) { toast(e.message, true); return; }
+  if (j.cancelled) return;
+  const L = S.settings.fixed || [], by = new Map(L.map(f => [f.name, f]));
+  const b = PLAN.bounds || (L.length ? [L[0].E, L[0].N, L[0].E, L[0].N] : null);
+  modal("<h3>Fixed points from " + esc(j.name) + '</h3><div class="fixl" id="fxPrev"></div><label class="toggle"><span>Swap east and north</span><input type="checkbox" id="fxSwap"></label><div id="fxInfo"></div>' +
+    '<label class="toggle" id="fxRepBox"><span>Replace points that are in the list</span><input type="checkbox" id="fxRep"></label><div class="btns"><button class="btn" id="mCancel">Cancel</button><button class="btn primary" id="mOk"></button></div>');
+  let P;
+  const show = () => {
+    P = j.points.map(p => $("fxSwap").checked ? Object.assign({}, p, {E: p.N, N: p.E}) : p);
+    const dup = P.filter(p => by.has(p.name)), dif = dup.map(p => Math.hypot(p.E - by.get(p.name).E, p.N - by.get(p.name).N)), n = P.length - ($("fxRep").checked ? 0 : dup.length);
+    const far = b && P.length ? Math.min(...P.map(p => Math.hypot(Math.max(b[0] - p.E, 0, p.E - b[2]), Math.max(b[1] - p.N, 0, p.N - b[3])))) : 0;
+    $("fxPrev").innerHTML = P.slice(0, 5).map(p => "<div><b>" + esc(p.name) + "</b><span>E " + fmt(p.E) + "  N " + fmt(p.N) + (p.H == null ? "" : "  H " + fmt(p.H)) + "</span></div>").join("");
+    $("fxInfo").innerHTML = '<div class="hint">' + P.length + " points" + (dup.length ? ", " + dup.length + " of them in the list already (up to " + Math.max(...dif).toFixed(3) + " m different)" : "") + "</div>" +
+      (far > 5000 ? '<div class="alert warn">The nearest one is ' + (far / 1000).toFixed(0) + " km away from the survey: east and north swapped, or another coordinate system?</div>" : "");
+    $("fxRepBox").style.display = dup.length ? "" : "none"; $("mOk").textContent = "Take " + n + " points"; $("mOk").disabled = !n;
+  };
+  $("fxSwap").onchange = $("fxRep").onchange = show; show();
+  $("mCancel").onclick = closeModal;
+  $("mOk").onclick = () => {
+    if ($("fxRep").checked) { const m = new Map(P.map(p => [p.name, p])); setFixed(L.filter(f => !m.has(f.name)).concat(P)); } else setFixed(L.concat(P.filter(p => !by.has(p.name))));
+    closeModal(); toast((S.settings.fixed || []).length + " fixed points in the list");
+  };
+}
+function drawFixed() {     // triangle with a dot
+  const L = S && S.settings.fixed; if (!L || !L.length || M3.on) return;
+  const col = document.documentElement.dataset.theme === "dark" ? "#3fd0b0" : "#0f8a6d", names = UI.labels && (V.s > 3 || L.length < 40);
+  const known = f => UI.tab === "station" && STN.pts.some(p => p.name === f.name && Math.abs(stNum(p.E) - f.E) < .01 && Math.abs(stNum(p.N) - f.N) < .01);     // chosen for the new station: named by drawStation
+  ctx.save(); ctx.strokeStyle = ctx.fillStyle = col; ctx.lineWidth = 1.8;
+  for (const f of L) {
+    const x = sx(f.E), y = sy(f.N); if (x < -60 || y < -20 || x > W + 20 || y > H + 20) continue;
+    ctx.beginPath(); ctx.moveTo(x, y - 9); ctx.lineTo(x + 8, y + 5); ctx.lineTo(x - 8, y + 5); ctx.closePath(); ctx.stroke(); ctx.beginPath(); ctx.arc(x, y, 1.6, 0, 7); ctx.fill();
+    if (names && !known(f)) label(f.name, x + 11, y, col, 11);
+  }
+  ctx.restore();
+}
+/* ======================= measured with a wrong reflector height ======================= */
+async function heightDialog(i) {
+  const r = PLAN.rows[i]; let h0 = null;
+  try { h0 = (await api("/api/heights", {row: i, dry: true})).r.h; } catch (e) { toast(e.message, true); return; }
+  closePop();
+  modal('<h3>Correct the reflector height</h3><div class="hint">From <b class="mono">' + esc(r[0]) + "</b> (measurement " + (i + 1) + ') on. The heights change by the difference; east and north stay.</div>' +
+    '<label class="f">Which measurements<select id="hrScope"><option value="end">this and all later ones</option><option value="station">up to the next station</option><option value="n">this and the following…</option><option value="one">only this one</option></select></label>' +
+    '<label class="f" id="hrNBox">Number of measurements<input type="number" min="1" id="hrN" value="10"></label>' +
+    '<div class="row"><label class="f">Measured with<input type="text" inputmode="decimal" id="hrWas" class="mono" value="' + (h0 != null ? h0 : S.settings.target_h || 0) + '"></label><label class="f">Right would be<input type="text" inputmode="decimal" id="hrNew" class="mono"></label></div>' +
+    '<div class="hint" id="hrInfo"></div><label class="toggle" id="hrOnBox"><span id="hrOnT"></span><input type="checkbox" id="hrOn" checked></label>' +
+    '<div class="btns"><button class="btn" id="mCancel">Cancel</button><button class="btn primary" id="mOk" disabled>Correct</button></div>');
+  const body = dry => ({row: i, scope: $("hrScope").value, count: +$("hrN").value || 1, was: $("hrWas").value, should: $("hrNew").value, dry});
+  const goesOn = () => $("hrScope").value === "end" && Math.abs((S.settings.target_h || 0) - stNum($("hrWas").value)) < .0006;
+  let q = 0;
+  const show = async () => {
+    const k = ++q, a = stNum($("hrWas").value), b = stNum($("hrNew").value), ok = a != null && b != null && !Number.isNaN(a + b) && Math.abs(a - b) > .0004;
+    $("hrNBox").style.display = $("hrScope").value === "n" ? "" : "none"; $("hrOnBox").style.display = ok && goesOn() ? "" : "none"; $("mOk").disabled = true; $("hrInfo").textContent = "";
+    if (!ok) return;
+    $("hrOnT").textContent = "Go on with reflector height " + fmt(b);
+    try {
+      const x = (await api("/api/heights", body(true))).r; if (k !== q || !$("hrInfo")) return;
+      $("hrInfo").innerHTML = "<b>" + x.n + (x.n === 1 ? " measurement" : " measurements") + "</b>, heights " + (a - b > 0 ? "+" : "−") + Math.abs(a - b).toFixed(3) + " m" + (x.last && x.n > 1 ? ", last one " + esc(x.last) : "") + (x.left ? "<br>" + x.left + (x.left === 1 ? " in between was measured with another reflector height: it stays as it is." : " in between were measured with another reflector height: they stay as they are.") : "");
+      $("mOk").disabled = !x.n;
+    } catch (e) { if (k === q) $("hrInfo").textContent = e.message; }
+  };
+  $("modal").querySelectorAll("input[type=text],input[type=number]").forEach(x => x.oninput = show); $("hrScope").onchange = show; show(); $("hrNew").focus();
+  $("mCancel").onclick = closeModal;
+  $("mOk").onclick = async () => {
+    const on = goesOn() && $("hrOn").checked, b = stNum($("hrNew").value);
+    try { const x = (await api("/api/heights", body(false))).r; if (on) saveSetting("target_h", b); closeModal(); toast(x.n + " heights corrected. Undo is possible."); } catch (e) { toast(e.message, true); }
+  };
+}
+function modal(html, cls) { closeMenu(); $("modal").innerHTML = html; $("modal").className = "modal " + (cls || ""); $("veil").classList.add("on"); }
+function closeModal() { $("veil").classList.remove("on"); const f = OSDONE; OSDONE = null; if (f) setTimeout(f, 0); }
+$("veil").addEventListener("click", e => { if (e.target === $("veil")) closeModal(); });
+const UNDO = "Undo (Ctrl+Z) works until AS4Field is closed.";
 function describeId(p) {
   const m = /^(\d{4,6})([A-Za-z])(\d{2})(\d{3,6})$/.exec(p);
   const names = {"00": "Section nail", "01": "Height point", "02": "Polyline", "03": "Polygon", "06": "Posthole", "33": "Closed polyline", "51": "Sample point", "52": "Sample polyline", "53": "Sample polygon", "61": "Posthole", "71": "Find point", "72": "Find polyline", "73": "Find polygon", "81": "3D marker", "91": "Fixed point", "92": "Trench polyline", "93": "Trench polygon"};
@@ -12077,10 +14103,10 @@ function describeId(p) {
 }
 function discard(i) {
   const r = PLAN.rows[i];
-  modal("<h3>Discard " + esc(r[0]) + "?</h3><div class=\"hint\">The measurement is removed from the survey file" + (S.dataset && S.dataset.kind === "gsi" ? " (with a code line that belongs only to it)" : "") + ". Undo is possible as long as AS4Field is open.</div>" +
+  modal("<h3>Discard " + esc(r[0]) + "?</h3><div class=\"hint\">The measurement is removed from the survey file. " + UNDO + "</div>" +
     '<div class="btns"><button class="btn" id="mCancel">Cancel</button><button class="btn primary" id="mOk" style="background:var(--err);border-color:var(--err);color:#fff">Discard</button></div>');
   $("mCancel").onclick = closeModal;
-  $("mOk").onclick = async () => { try { const j = await api("/api/delete", {row: i}); closeModal(); closePop(); sel = null; toast(j.msg); } catch (e) { toast(e.message, true); } };
+  $("mOk").onclick = async () => { try { const j = await api("/api/edit/delete", {rows: [i]}); closeModal(); closePop(); sel = null; toast(j.msg); } catch (e) { toast(e.message, true); } };
 }
 
 /* ======================= last measurement card ======================= */
@@ -12089,61 +14115,72 @@ function pidHtml(p, d) {
   const sl = d.seqlen;
   return '<span class="f">' + esc(p.slice(0, p.length - sl - 3)) + '</span><span class="l">' + esc(p.charAt(p.length - sl - 3)) + '</span><span class="s">' + esc(p.substr(p.length - sl - 2, 2)) + '</span><span class="q">' + esc(p.slice(p.length - sl)) + "</span>";
 }
-let lastOpen = null;
+let lastOpen = null, lastSet = false;     // lastSet: opened or closed by the user, then it stays so
 function renderLast() {
   if (!$("lastMain")) {
-    $("last").innerHTML = '<div id="lastMain"></div><div id="liveCodeBox" class="livecode">' +
-      '<div class="np-h">Next point<span class="np-id mono" id="npId"></span><span class="tg">IDs from<span class="seg mini-seg" id="pcIds" title="Which point ID measurements released on the instrument get. Points measured with the Measure button always get the ID set here."><button data-v="0">Total station</button><button data-v="1">AS4Field</button></span></span></div>' +
-      '<div class="np-row"><input id="npF" class="mono" maxlength="6" placeholder="Feature" title="Feature number" inputmode="numeric"><input id="npC" class="mono" maxlength="1" title="Container letter"><select id="npS" class="mono" title="Shape type"></select><input id="npN" class="mono" type="number" min="1" title="Running number - goes up by one with every point"><button class="mini" id="npLast" title="From the last measurement (next number)">↺</button></div>' +
-      '<div class="np-go"><input type="text" id="liveCode" class="mono" maxlength="16" placeholder="Code" autocomplete="off" title="Measurements without a code get this code (word 71 in the survey file). Empty: off."><button class="mini" id="liveCodeX" title="No code">✕</button><span class="spacer" style="flex:1"></span><button class="btn primary" id="measBtn" title="The instrument measures (GSI Online); the point gets the ID above">Measure</button></div></div>';
-    const npSet = (k, v) => { const o = Object.assign({}, S.settings.next_pt || {}); o[k] = v; saveSetting("next_pt", o); renderLiveCode(); };
-    $("npF").addEventListener("change", e => { const v = e.target.value.trim(); if (v && !/^\d{1,6}$/.test(v)) { toast("The feature as a number", true); return; } npSet("f", v); });
-    $("npC").addEventListener("input", e => { const v = e.target.value.toUpperCase().replace(/[^A-Z]/g, ""); e.target.value = v; if (v) npSet("c", v); });
-    $("npS").addEventListener("change", e => npSet("s", e.target.value));
-    $("npN").addEventListener("change", e => { const v = parseInt(e.target.value, 10); if (v >= 1) npSet("n", v); });
+    $("last").innerHTML = '<div id="lastMain"></div><div id="liveCodeBox" class="livecode"><div class="np-h">Next point<label title="Which point ID a measurement released on the instrument gets. The Measure button always takes the ID set here.">IDs from</label><span class="seg mini-seg" id="pcIds"><button data-v="0">Total station</button><button data-v="1">AS4Field</button></span></div>' +
+      '<div class="np-row" id="npRow"><input id="npF" class="mono" maxlength="6" placeholder="Feature" title="Feature number" inputmode="numeric"><input id="npC" class="mono" maxlength="1" title="Container letter"><select id="npS" class="mono" title="Shape type"></select><input id="npN" class="mono" type="number" min="1" title="Running number - goes up by one with every point"><button class="mini" id="npLast" title="Go on with the ID of the last measurement">↺</button></div><div class="np-q" id="npQ"></div>' +
+      '<div class="np-go"><input type="search" id="liveCode" class="mono" maxlength="16" placeholder="Code" autocomplete="off" title="Measurements without a code get this code. Empty: none."><button class="btn primary" id="npMeas">Measure</button></div>' +
+      '</div><div id="npSt"><span id="npStn"></span><button class="tgt" id="npTgt" title="Which reflector height counts, and where it comes from"></button></div>';
+    // another feature, letter or type: the running number that is free comes from the server
+    const npSet = o => { if (!o.new) Object.assign(S.settings.next_pt, o); renderLiveCode(); api("/api/nextpt", o).catch(e => toast(e.message, true)); };
+    $("npF").addEventListener("change", e => { const v = e.target.value.trim(); if (v && !/^\d{1,6}$/.test(v)) { toast("The feature as a number", true); return; } npSet({f: v}); });
+    $("npC").addEventListener("input", e => { const v = e.target.value.toUpperCase().replace(/[^A-Z]/g, ""); e.target.value = v; if (v) npSet({c: v}); });
+    $("npS").addEventListener("change", e => npSet({s: e.target.value}));
+    $("npN").addEventListener("change", e => { const v = parseInt(e.target.value, 10); if (v >= 1) { S.settings.next_pt.n = v; renderLiveCode(); api("/api/settings", {next_pt: {n: v}}).catch(er => toast(er.message, true)); } });
     $("npLast").onclick = () => {
       const n = PLAN.rows.length, d = n && PLAN.info[n - 1] && PLAN.info[n - 1].id;
       if (!d) { toast("The last measurement has no ArchSurv point ID", true); return; }
-      saveSetting("next_pt", {f: String(+d.feature), c: d.letter, s: d.shape, n: d.seq + 1, w: d.seqlen || 3}); renderLiveCode();
+      npSet({f: String(+d.feature), c: d.letter, s: d.shape, w: d.seqlen || 3});
     };
-    $("pcIds").onclick = e => { const b = e.target.closest("button"); if (b) { saveSetting("pc_ids", b.dataset.v === "1"); renderLiveCode(); } };
-    $("measBtn").onclick = measureNow;
+    $("pcIds").onclick = e => { const b = e.target.closest("button"); if (b) { saveSetting("pc_ids", b.dataset.v === "1"); renderLast(); } };
+    $("npMeas").onclick = measureNow;
+    $("npQ").onclick = e => {
+      const b = e.target.closest("button"); if (!b) return;
+      if (b.dataset.s) npSet({s: b.dataset.s}); else if (b.dataset.new) npSet({new: b.dataset.new}); else openSheet((S.settings.next_pt || {}).f);
+    };
+    $("npTgt").onclick = targetDialog;
     const lc = $("liveCode");
     lc.addEventListener("change", () => { const v = lc.value.trim(); if (/[\s,]/.test(v)) { toast("A code without spaces or commas", true); return; } saveSetting("live_code", v); renderLiveCode(); });
     lc.addEventListener("keydown", e => { if (e.key === "Enter") lc.blur(); });
-    $("liveCodeX").onclick = () => { lc.value = ""; saveSetting("live_code", ""); renderLiveCode(); };
+    lc.addEventListener("search", () => { if (!lc.value) { saveSetting("live_code", ""); renderLiveCode(); } });     // its ✕
   }
   renderLiveCode();
   const box = $("lastMain"), n = PLAN.rows.length;
-  if (lastOpen === null && S) lastOpen = !!S.running;
+  $("last").classList.toggle("staking", !!(S && S.stake));
+  if (S && S.stake) { box.innerHTML = stakeHtml(S.stake); bindStake(); return; }
+  if (lastOpen === null && S) lastOpen = !!S.running && innerHeight >= 700;
   if (!n) {
-    box.innerHTML = '<div class="last-h">' + (S && S.running ? "Waiting for the first measurement" : "Ready") + '</div><div class="last-b hint">' +
-      (S && S.running ? "Measure a point on the instrument." : "Open a survey file or start recording." + (S && S.settings.instrument_format === "gsi" ? " Leica: data output to <b>Interface</b>, <b>GSI 16</b>, a mask with <b>coordinates</b>." : "")) + "</div>";
+    const run = S && S.running, go = S && groupState().inst[0];
+    box.innerHTML = '<div class="last-h">' + (run ? "Waiting for the first measurement" : "Ready") + '</div><div class="last-b"><div class="hint">' +
+      (run ? "Measure a point on the instrument." : go ? "Choose the instrument, or open a survey file." : "Start recording, or open a survey file.") + "</div>" + (run ? "" : '<div class="btns"><button class="btn primary" id="rdGo">' + (go ? "Instrument…" : "Start recording") + '</button><button class="btn" id="rdOpen">Open a file…</button></div>') + "</div>";
+    if (!run) { $("rdGo").onclick = () => go ? goTo("survey", "inst") : $("runBtn").click(); $("rdOpen").onclick = () => $("openBtn").click(); }
     return;
   }
   const i = n - 1, r = PLAN.rows[i], inf = PLAN.info[i] || {}, d = inf.id;
-  let chips = '<span class="chip k-' + esc(inf.kind) + '">' + esc(d ? d.shape_name + " (" + d.shape + ")" : KIND[inf.kind] || inf.kind) + "</span>";
-  if (d) chips += '<span class="chip">Feature <b>' + esc(+d.feature) + '</b></span><span class="chip">' + (d.category === "posthole" ? "Ø" : "Container") + " <b>" + esc(d.letter) + '</b></span><span class="chip">No. <b>' + d.seq + "</b></span>";
+  let chips = '<span class="chip k-' + esc(inf.kind) + '">' + esc(d ? d.shape_name : KIND[inf.kind] || inf.kind) + "</span>";
   if (r[4] && r[4].replace(/-/g, "")) chips += '<span class="chip">Code <b>' + esc(r[4]) + "</b></span>";
-  if (rowLayer(i)) chips += '<span class="chip">Layer <b>' + esc(rowLayer(i)) + "</b></span>";
-  const notes = (inf.notes || []).map(t => '<div class="alert ' + (/^gap/.test(t) ? "warn" : "info") + '">' + esc(t) + "</div>").join("");
-  box.innerHTML = '<div class="last-h">Last measurement <span class="muted" id="lastAgo" style="text-transform:none;letter-spacing:0;font-weight:500"></span><span class="spacer" style="flex:1"></span><button class="mini" id="lastTog">' + (lastOpen ? "−" : "+") + "</button></div>" +
-    '<div class="last-b"><div class="pid" style="cursor:pointer" id="lastPid" title="Select">' + pidHtml(r[0], d) + "</div>" +
-    (lastOpen ? '<div class="chips">' + chips + '</div><div class="xyz"><div><span>X / E</span><b>' + esc(r[1]) + "</b></div><div><span>Y / N</span><b>" + esc(r[2]) + "</b></div><div><span>Z / H</span><b>" + esc(r[3]) + "</b></div></div>" + notes : "") +
-    (inf.next ? '<div class="next">Next <b>' + esc(inf.next) + '</b><button class="mini" id="nextCopy">Copy</button></div>' : "") + "</div>";
-  $("lastTog").onclick = () => { lastOpen = !lastOpen; renderLast(); };
+  if (rowLayer(i) && rowLayer(i) !== "as4_vertices") chips += '<span class="chip">Layer <b>' + esc(rowLayer(i)) + "</b></span>";
+  const note = t => '<div class="alert ' + (isWarn(t) ? "warn" : "info") + '">' + esc(t) + (/^gap/.test(t) || !isWarn(t) || PLAN.editable === false ? "" : ' <button class="mini lastDel">Discard</button>') + "</div>";
+  const N = inf.notes || [], warn = N.filter(isWarn).map(note).join(""), info = lastOpen ? N.filter(t => !isWarn(t)).map(note).join("") : "";     // warnings first, also while the card is small
+  box.innerHTML = '<div class="last-h">Last measurement <span class="muted" id="lastAgo"></span><span class="spacer"></span><button class="mini" id="lastTog">' + (lastOpen ? "Less" : "More") + "</button></div>" +
+    '<div class="last-b"><div class="pid" style="cursor:pointer" id="lastPid" title="Select">' + pidHtml(r[0], d) + "</div>" + warn +
+    (lastOpen ? '<div class="chips">' + chips + '</div><div class="xyz"><div><span>X / E</span><b>' + esc(r[1]) + "</b></div><div><span>Y / N</span><b>" + esc(r[2]) + "</b></div><div><span>Z / H</span><b>" + esc(r[3]) + "</b></div></div>" : "") + info +
+    (inf.next && S && S.running && !nextHere() ? '<div class="next">Next <b>' + esc(inf.next) + "</b></div>" : "") + "</div>";
+  $("lastTog").onclick = () => { lastOpen = !lastOpen; lastSet = true; renderLast(); };
   $("lastPid").onclick = () => selectRow(i, true);
-  if ($("nextCopy")) $("nextCopy").onclick = () => copy(inf.next);
+  box.querySelectorAll(".lastDel").forEach(b => b.onclick = () => discard(i));
 }
 
 function nextId(o) {
   if (!o || !/^\d{1,6}$/.test(o.f || "") || !/^[A-Z]$/.test(o.c || "") || !/^\d\d$/.test(o.s || "")) return "";
   return o.f.padStart(4, "0") + o.c + o.s + String(o.n || 1).padStart(Math.max(3, Math.min(6, o.w || 3)), "0");
 }
+const nextHere = () => S.remote || S.settings.pc_ids;     // the ID set in AS4Field is used at all
 function renderLiveCode() {
   const b = $("liveCodeBox"); if (!b || !S) return;
-  const gsi = S.dataset && S.dataset.kind === "gsi", st = S.settings;
-  b.style.display = gsi && (S.running || st.live_code || st.pc_ids) ? "" : "none";
+  const st = S.settings, id = nextHere();
+  b.style.display = $("npSt").style.display = S.running && S.dataset && S.dataset.kind === "gsi" ? "" : "none"; $("npRow").style.display = id ? "" : "none";
   if (document.activeElement !== $("liveCode")) $("liveCode").value = st.live_code || "";
   b.classList.toggle("on", !!st.live_code);
   const o = st.next_pt || {}, sel = $("npS");
@@ -12151,89 +14188,185 @@ function renderLiveCode() {
   const set = (id, v) => { if (document.activeElement !== $(id)) $(id).value = v; };
   set("npF", o.f || ""); set("npC", o.c || ""); set("npN", o.n || 1); sel.value = o.s || "03";
   $("pcIds").querySelectorAll("button").forEach(b => b.classList.toggle("on", (b.dataset.v === "1") === !!st.pc_ids));
-  const id = nextId(o);
-  $("npId").innerHTML = id ? pidHtml(id, {seqlen: Math.max(3, Math.min(6, o.w || 3))}) : '<span class="muted" style="font-weight:500">feature?</span>';
-  $("measBtn").style.display = S.remote ? "" : "none";
-  $("npId").style.opacity = (st.pc_ids || S.remote) ? 1 : .45;
+  const qt = String(st.quick_types || "").split(/[\s,;]+/).filter(t => (S.shapes || {})[t]), qk = JSON.stringify([st.quick, qt, o.s]);
+  if ($("npQ").dataset.k !== qk) {
+    $("npQ").dataset.k = qk;
+    $("npQ").innerHTML = '<button data-new="feature" title="The next free feature number">+ Feature</button><button data-new="line" title="The next free letter: another line or polygon of this feature"' + ((S.lines || []).includes(o.s) ? "" : " disabled") + ">+ Line</button><i></i>" +
+      qt.map(t => '<button class="mono' + (t === o.s ? " on" : "") + '" data-s="' + t + '" title="' + esc(S.shapes[t]) + '">' + t + "</button>").join("") + '<button title="Feature sheet">✎</button>';
+  }
+  $("npQ").style.display = st.quick && id ? "" : "none";
+  const rs = st.rstation || {}, on = rs.E != null && rs.use !== false;
+  const ck = S.check;
+  $("npStn").innerHTML = "Station <b>" + (on ? esc(rs.name) : "of the instrument") + "</b>" + (ck ? ' <span class="' + (ck.ok ? "ok" : "bad") + '">' + (ck.ok ? "✓" : "✗") + " " + esc(ck.time) + "</span>" : "");
+  $("npStn").title = (on ? "Set in AS4Field, " + (rs.time || "") : "Coordinates as the instrument computes them") + (ck ? "; checked on " + ck.name + ", " + ck.time : "");
+  renderTarget();
+  $("npMeas").style.display = S.remote ? "" : "none"; $("npMeas").title = "The instrument measures; the point gets the ID " + (nextId(o) || "set above");
+}
+/* ---- the reflector height that counts, who says so, and what is measured on ---- */
+const EDM = {prism: "with prism", tape: "on tape", none: "no prism"}, HRSRC = {instrument: "from the instrument", typed: "typed here"};
+function renderTarget() {
+  const t = S.target || {}, h = +S.settings.target_h || 0, bad = t.edm === "none" && h > 0, live = S.running && S.settings.source !== "replay";
+  const html = 'Reflector <b class="mono">' + fmt(h) + " m</b>" + (t.edm ? ' · <span class="' + (bad ? "wrn" : "") + '">' + EDM[t.edm] + (bad ? "!" : "") + "</span>" : "") + ' · <span class="' + (t.src ? "" : "wrn") + '">' + (HRSRC[t.src] || "as last time, not confirmed") + "</span>";
+  for (const id of ["npTgt", "stTgt"]) { const b = $(id); if (!b) continue; b.classList.toggle("hidden", !live); if (b.dataset.h !== html) { b.innerHTML = html; b.dataset.h = html; } }
+}
+function targetDialog() {
+  const t = S.target || {}, bad = t.edm === "none" && +S.settings.target_h > 0;
+  modal('<h3>Reflector height</h3><div class="hint">' + (t.src === "instrument" ? "Read from the instrument, last at " + esc(t.t) + ". When it is changed there, it changes here." : t.src === "typed" ? "Typed here at " + esc(t.t) + ". A height the instrument sends replaces it." : "The one of last time. It is replaced by the first height the instrument sends (with a measurement, or when asked).") + "</div>" +
+    (bad ? '<div class="alert warn">The instrument measures without a prism (directly on the surface). Then the reflector height has to be 0, else all heights come out ' + fmt(+S.settings.target_h) + " m too low.</div>" : "") +
+    '<label class="f">Height (m)<input type="text" inputmode="decimal" id="tgH" class="mono" value="' + fmt(+S.settings.target_h || 0) + '"></label><div class="hint">' +
+    (t.sets ? "It is set on the instrument too." : "This instrument does not take it from here: enter it there as well.") + '</div><div class="btns"><button class="btn" id="mCancel">Cancel</button>' + (S.remote && !t.asks ? '<button class="btn" id="tgAsk">Ask the instrument</button>' : "") + '<button class="btn primary" id="mOk">Use it</button></div>');
+  const inp = $("tgH"); inp.focus(); inp.select(); inp.onkeydown = e => { if (e.key === "Enter") $("mOk").click(); };
+  $("mCancel").onclick = closeModal;
+  if ($("tgAsk")) $("tgAsk").onclick = async e => { const b = e.currentTarget; b.disabled = true; b.textContent = "Asking…"; try { toast((await api("/api/remote/test", {})).msg); closeModal(); } catch (er) { toast(er.message, true); b.disabled = false; b.textContent = "Ask the instrument"; } };
+  $("mOk").onclick = () => { const v = stNum(inp.value); if (v == null || Number.isNaN(v)) { toast("The reflector height as a number", true); return; } saveSetting("target_h", v); renderTarget(); closeModal(); };
 }
 let measuring = false;
 async function measureNow() {
   if (measuring) return;
-  measuring = true; $("measBtn").disabled = true; $("measBtn").textContent = "Measuring…";
+  measuring = true; $("npMeas").disabled = true; $("npMeas").textContent = "Measuring…";
   try { const j = await api("/api/measure", {}); toast(j.msg); }
-  catch (e) { toast(e.message, true); }
-  finally { measuring = false; if ($("measBtn")) { $("measBtn").disabled = false; $("measBtn").textContent = "Measure"; } }
+  catch (e) { toast(e.message, true); sound(SND.err); }
+  finally { measuring = false; if ($("npMeas")) { $("npMeas").disabled = false; $("npMeas").textContent = "Measure"; } }
 }
 
 /* ======================= station (free station computed in AS4Field) ======================= */
-const STN = {pts: [], res: null, pick: -1};
+const STN = {pts: [], res: null, pick: -1, wait: null, ghost: null, H: ""};
 const gon = r => fmt(((r * 200 / Math.PI) % 400 + 400) % 400, 4);
-const mm = v => v == null ? "–" : (v * 1000).toFixed(1);
+const mm = v => v == null ? "–" : (v * 1000).toFixed(1).replace(/^-(0\.0)$/, "$1");
 function stNum(v) { v = String(v == null ? "" : v).trim().replace(",", "."); return v === "" ? null : (isFinite(+v) ? +v : NaN); }
+const stFocus = () => { const a = document.activeElement; return !!a && a.tagName === "INPUT" && $("stPts").contains(a); };
+const stMeas = p => p.sd ? "Hz " + gon(p.hz) + "  V " + gon(p.v) + "  SD " + fmt(p.sd) + "  hr " + fmt(p.hr) : p.ed || p.E == null || p.E === "" ? "" : "E " + fmt(stNum(p.E)) + "  N " + fmt(stNum(p.N)) + (stNum(p.H) == null ? "" : "  H " + fmt(stNum(p.H)));
+function stName() {     // the next free name of the year: 2026_1, 2026_2 ...
+  const y = new Date().getFullYear(), used = new Set(PLAN.rows.map(r => r[0])); let k = 1; while (used.has(y + "_" + k)) k++; return y + "_" + k;
+}
 function renderStation() {
   if (!S) return;
   const st = S.settings;
   if (document.activeElement !== $("stHi")) $("stHi").value = STN.hi != null ? STN.hi : (st.rstation && st.rstation.hi ? st.rstation.hi : "");
-  if (document.activeElement !== $("stHr")) $("stHr").value = st.target_h || 0;
+  renderTarget(); renderFixed(); renderStake();
+  if (!$("stName").value && document.activeElement !== $("stName")) $("stName").value = stName();
   $("stPushRow").style.display = S.remote ? "flex" : "none";
-  $("stPts").innerHTML = STN.pts.map((p, i) => '<div class="stp' + (p.use === false ? " off" : "") + '" data-i="' + i + '">' +
-    '<div class="r"><input type="checkbox" data-f="use" title="Use this point"' + (p.use === false ? "" : " checked") + '><input class="c mono" data-f="name" placeholder="Point" value="' + esc(p.name || "") + '">' +
-    '<button class="mini" data-a="pick" title="Pick in the plan"' + (STN.pick === i ? ' style="background:var(--accent);color:#fff"' : "") + '>◎</button><button class="mini" data-a="meas">Measure</button><button class="mini" data-a="del" title="Remove">✕</button></div>' +
-    '<div class="r"><input class="c mono" data-f="E" placeholder="E" value="' + (p.E ?? "") + '"><input class="c mono" data-f="N" placeholder="N" value="' + (p.N ?? "") + '"><input class="n mono" data-f="H" placeholder="H" title="Height - empty: the point does not count for the height" value="' + (p.H ?? "") + '"></div>' +
-    '<div class="m' + (p.sd ? " ok" : "") + '">' + (p.sd ? "Hz " + gon(p.hz) + "  V " + gon(p.v) + "  SD " + fmt(p.sd, 4) + " m  hr " + fmt(p.hr, 3) : "not measured") + "</div></div>").join("") ||
-    '<div class="hint">No known points yet.</div>';
-  renderStRes(); renderStCur();
+  if (stFocus() && $("stPts").querySelectorAll(".stp").length === STN.pts.length) stStatus();     // somebody types there: leave the fields alone
+  else $("stPts").innerHTML = STN.pts.map((p, i) => '<div class="stp" data-i="' + i + '"><div class="r"><input type="checkbox" data-f="use" title="Use this point"' + (p.use === false ? "" : " checked") + ">" +
+    (p.ed ? '<input class="c mono" data-f="name" list="stKnown" placeholder="Point" autocomplete="off" title="The name of a known point fills in its coordinates" value="' + esc(p.name || "") + '">' : '<span class="nm">' + esc(p.name) + "</span>") +
+    '<button class="btn" data-a="meas"></button><button class="mini" data-a="ed" title="Name and coordinates">✎</button><button class="mini" data-a="del" title="Remove">✕</button></div>' +
+    (p.ed ? '<div class="r"><input class="c mono" data-f="E" inputmode="decimal" placeholder="E" value="' + esc(p.E ?? "") + '"><input class="c mono" data-f="N" inputmode="decimal" placeholder="N" value="' + esc(p.N ?? "") + '"><input class="n mono" data-f="H" inputmode="decimal" placeholder="H" title="Height - empty: the point does not count for the height" value="' + esc(p.H ?? "") + '"></div>' : "") +
+    '<div class="m"></div></div>').join("");
+  const free = (st.fixed || []).filter(f => !STN.pts.some(p => p.name === f.name)), b = PLAN.bounds, d2 = f => b ? Math.hypot(f.E - (b[0] + b[2]) / 2, f.N - (b[1] + b[3]) / 2) : 0;     // many: the nearest ones
+  const near = new Set(free.length > 12 ? free.slice().sort((p, q) => d2(p) - d2(q)).slice(0, 12) : free);
+  $("stChips").innerHTML = free.filter(f => near.has(f)).map(f => '<button data-n="' + esc(f.name) + '" title="' + esc(fixTxt(f)) + '">+ ' + esc(f.name) + "</button>").join("");
+  stStatus(); renderStRes(); renderStCur();
 }
+function stStatus() {     // everything of the point list that is no input field
+  $("stPts").querySelectorAll(".stp").forEach((d, i) => {
+    const p = STN.pts[i]; if (!p) return;
+    const m = d.querySelector(".m"), b = d.querySelector('[data-a="meas"]'), t = stMeas(p);
+    d.classList.toggle("off", p.use === false); d.querySelector('[data-f="use"]').classList.toggle("hidden", !p.sd);
+    m.textContent = t; m.classList.toggle("ok", !!p.sd); m.classList.toggle("hidden", !t);
+    b.textContent = STN.wait === p ? "…" : p.sd ? "Again" : "Measure"; b.disabled = STN.wait === p;
+  });
+}
+function knownPoints() {     // points that can be known points: the list of fixed points, then stations and names that are no ArchSurv IDs. The first of each name: later ones are checks
+  const m = new Map((S.settings.fixed || []).map(f => [f.name, [f.name, f.E, f.N, f.H]])); PLAN.rows.forEach((r, i) => { const d = (PLAN.info[i] || {}).id; if ((!d || d.shape === "91") && !m.has(r[0])) m.set(r[0], r); }); return m;
+}
+function pickBar(txt) { $("pickTxt").textContent = txt || ""; $("pickBar").classList.toggle("hidden", !txt); }
+function stPick(i) {
+  STN.pick = i; STN.ghost = null; cv.classList.toggle("picking", i >= 0); $("layout").classList.toggle("picking", i >= 0);
+  if (i >= 0) { hideTip(); closePop(); }
+  pickBar(i === FIXPICK || i === STKPICK ? "Click the point in the plan" : i >= 0 ? "Click the known point in the plan" : STN.wait && STN.key ? KEYTXT : "");
+  setTimeout(resize, 0);
+}
+const KEYTXT = "Aim at the known point and release the measurement on the instrument";
+const MM = v => v == null ? "no height" : Math.round(v * 1000) + " mm";
+function stWaitEnd() { STN.wait = null; STN.key = false; if (STN.pick < 0) pickBar(""); }
+$("pickX").onclick = () => { if (STN.pick >= 0) { stPick(-1); return; } stWaitEnd(); api("/api/station/wait", {}).catch(() => {}); stStatus(); };
+function stTake(p, m) { sound(SND.ok); Object.assign(p, {hz: m.hz, v: m.v, sd: m.sd, hr: m.hr}); stWaitEnd(); if (stNum(p.E) != null && stNum(p.N) != null && !stFocus()) p.ed = false; renderStation(); stCompute().then(() => { if (STN.res) $("stSetRow").scrollIntoView({block: "nearest"}); }); }
 function renderStRes() {
-  const r = STN.res, box = $("stRes");
-  if (!r) { box.innerHTML = STN.err ? '<div class="alert warn">' + esc(STN.err) + "</div>" : ""; return; }
-  const lim = Math.max(0.01, 3 * (r.s0 || 0)), pm = v => v == null ? "–" : "± " + (v * 1000).toFixed(1) + " mm";
-  const acc = [["Position accuracy", pm(r.sPos), r.sE != null ? "E " + pm(r.sE) + " · N " + pm(r.sN) : ""],
-    ["Height accuracy", r.sHmean != null ? pm(r.sHmean) : "–", r.n_height < 2 ? (r.n_height ? "one point with a height - no check" : "no point with a height") : "from " + r.n_height + " points, spread " + pm(r.sH)],
-    ["Hz accuracy", r.sOri != null ? "± " + (r.sOri * 200 / Math.PI * 1000).toFixed(1) + " mgon" : "–", "orientation " + gon(r.ori) + " gon"]];
-  box.innerHTML = '<div class="stres"><div class="stacc">' + acc.map(a => '<div><span>' + a[0] + '</span><b>' + a[1] + '</b><small>' + esc(a[2]) + "</small></div>").join("") + "</div>" +
-    '<div class="xyz"><div><span>E</span><b>' + fmt(r.E, 4) + "</b></div><div><span>N</span><b>" + fmt(r.N, 4) + "</b></div><div><span>" + (r.hi ? "H ground" : "H axis") + "</span><b>" + (r.H == null ? "–" : fmt(r.H, 4)) + "</b></div></div>" +
-    '<div class="hint">s0 ' + (r.s0 == null ? "–" : mm(r.s0) + " mm") + ", " + r.redundancy + " redundant" + (r.redundancy < 3 ? " - weak check, a third point helps" : "") + " · a free scale would be " + r.scale_ppm.toFixed(0) + " ppm (not used)" + (Math.abs(r.scale_ppm) > 2000 ? ' - <b class="big">the measured distances do not fit the coordinates: wrong point aimed at, or wrong coordinates?</b>' : "") + "</div>" +
-    '<table><tr><th>Point</th><th>dE mm</th><th>dN mm</th><th>dL mm</th><th>dH mm</th></tr>' +
+  const n = stPoints().length, r = STN.res, box = $("stRes"); renderGroups();
+  $("stSetRow").style.display = STN.pts.length ? "" : "none"; $("stSet").disabled = n < 2;
+  if (document.activeElement && document.activeElement.id === "stHtyped" && r) return;
+  if (!r) { box.innerHTML = STN.err ? '<div class="alert warn">' + esc(STN.err) + "</div>" : n === 1 ? '<div class="hint">One more known point, at least.</div>' : ""; return; }
+  const lim = Math.max(0.01, 3 * (r.s0 || 0)), pm = v => v == null ? "–" : "± " + (v * 1000).toFixed(1), tile = (t, b, u) => "<div><span>" + t + "</span><b>" + b + (u && b !== "–" ? " " + u : "") + "</b></div>", more = box.querySelector(".more");
+  box.innerHTML = '<div class="stres"><div class="xyz" title="Accuracy (standard deviation)">' + tile("Position", pm(r.sPos), "mm") + tile("Height", pm(r.sHmean), "mm") + tile("Hz", pm(r.sOri == null ? null : r.sOri * 200 / Math.PI), "mgon") + "</div>" +
+    (Math.abs(r.scale_ppm) > 2000 ? '<div class="alert warn">The measured distances do not fit the coordinates: wrong point aimed at, or wrong coordinates?</div>' : "") +
+    '<table><tr><th>mm</th><th>dE</th><th>dN</th><th>dL</th><th>dH</th></tr>' +
     r.residuals.map(x => "<tr><td>" + esc(x.name) + "</td><td>" + mm(x.dE) + "</td><td>" + mm(x.dN) + '</td><td class="' + (x.dL > lim ? "big" : "") + '">' + mm(x.dL) + '</td><td class="' + (x.dH != null && Math.abs(x.dH) > lim ? "big" : "") + '">' + mm(x.dH) + "</td></tr>").join("") + "</table>" +
-    (r.H == null ? '<label class="f">Station height - no known point has a height: type the height of the instrument\'s axis' + (r.hi ? " minus the instrument height" : "") + '<input type="number" step="0.001" id="stHtyped" class="mono"></label>' : "") + "</div>";
+    (r.redundancy < 3 ? '<div class="hint">Two points check each other only weakly: a third one helps.</div>' : "") +
+    (r.H == null ? '<label class="f">Station height - no known point has a height: type the height of the instrument\'s axis' + (r.hi ? " minus the instrument height" : "") + '<input type="text" inputmode="decimal" id="stHtyped" class="mono" value="' + esc(STN.H) + '"></label>' : "") +
+    '<details class="more"' + (more && more.open ? " open" : "") + '><summary>Coordinates and details</summary><div class="col"><div class="xyz">' + tile("E", fmt(r.E)) + tile("N", fmt(r.N)) + tile(r.hi ? "H ground" : "H axis", r.H == null ? "–" : fmt(r.H)) + "</div>" +
+    '<div class="hint">E ' + pm(r.sE) + " mm · N " + pm(r.sN) + " mm · s0 " + (r.s0 == null ? "–" : mm(r.s0) + " mm") + " · " + r.redundancy + " redundant<br>Height from " + r.n_height + (r.n_height === 1 ? " point, no check" : " points" + (r.n_height > 1 ? ", spread " + pm(r.sH) + " mm" : "")) +
+    "<br>Orientation " + gon(r.ori) + " gon · a free scale would be " + (Math.round(r.scale_ppm) || 0) + " ppm (not used)</div></div></details></div>";
+  if ($("stHtyped")) $("stHtyped").oninput = e => { STN.H = e.target.value; };
 }
+const today = t => esc(String(t || "").replace(new Date().toLocaleDateString("sv") + " ", ""));
 function renderStCur() {
-  const c = S.settings.rstation || {}, box = $("stCur");
-  if (c.E == null) { box.innerHTML = '<div class="hint">None. The Measure button then takes the coordinates the instrument computes from its own station.</div>'; return; }
-  box.innerHTML = '<div class="pid mono">' + esc(c.name) + '</div><div class="xyz"><div><span>E</span><b>' + fmt(c.E, 4) + "</b></div><div><span>N</span><b>" + fmt(c.N, 4) + "</b></div><div><span>H</span><b>" + fmt(c.H, 4) + "</b></div></div>" +
-    '<div class="hint">' + (c.hi ? "Instrument height " + fmt(c.hi, 3) + " · " : "Height of the axis · ") + (c.on_instrument ? "set on the instrument too (" + esc(c.on_instrument) + ")" : "orientation " + gon(c.ori) + " gon") + " · " + esc(c.time || "") + "</div>" +
-    '<label class="tg" style="display:flex;gap:6px;align-items:center;font-size:12px"><input type="checkbox" id="stUse"' + (c.use === false ? "" : " checked") + '>Use for all measurements</label>' +
-    '<div class="hint">' + (c.use === false ? "Off: every point takes the coordinates the instrument computes from its own station." : "Every point is computed from this station, also those released on the instrument (they need Hz, V and slope distance in the output mask; without them a point is not taken). Do not orient the instrument again while this station is in use.") + '</div><div class="btns"><button class="btn" id="stForget">Forget</button></div>';
-  $("stUse").onchange = e => saveSetting("rstation", {use: e.target.checked});
-  $("stForget").onclick = () => { saveSetting("rstation", {}); S.settings.rstation = {}; renderStCur(); draw(); };
+  const c = S.settings.rstation || {}, set = c.E != null, box = $("stCur"), more = box.querySelector(".more"); renderGroups();
+  if (box.contains(document.activeElement) && document.activeElement.id === "ckTol") return;
+  box.innerHTML = (set ? '<div class="cur"><b>' + esc(c.name) + "</b><span>" + today(c.time) + "</span></div>" + (c.use === false ? '<div class="alert warn">Not used: every point takes the coordinates the instrument computes from its own station.</div>' : "") +
+      '<div class="xyz"><div><span>E</span><b>' + fmt(c.E) + "</b></div><div><span>N</span><b>" + fmt(c.N) + "</b></div><div><span>H</span><b>" + fmt(c.H) + "</b></div></div>"
+      : '<div class="hint">None set here: points take the coordinates the instrument computes from its own station.</div>') +
+    '<button class="btn" id="stCheck" title="Measure a fixed point again: does the station still fit?">Check on a fixed point</button><div id="stChk">' + checkHtml(S.check) + "</div>" +
+    '<details class="more"' + (more && more.open ? " open" : "") + "><summary>" + (set ? "Tolerance, use, forget" : "Tolerance") + '</summary><div class="col"><label class="unit"><span>Tolerance of the check (mm)</span><input type="number" min="1" id="ckTol" value="' + (S.settings.check_tol || 10) + '"></label>' +
+    (set ? '<label class="toggle"><span>Use for all measurements</span><input type="checkbox" id="stUse"' + (c.use === false ? "" : " checked") + '></label><div class="hint">' + (c.hi ? "Instrument height " + fmt(c.hi) : "Height of the axis") + " · " + (c.on_instrument ? "set on the instrument too (" + esc(c.on_instrument) + ")" : "orientation " + gon(c.ori) + " gon") + '</div><button class="btn danger" id="stForget">Forget this station</button>' : "") + "</div></details>";
+  $("stCheck").onclick = stCheck; $("ckTol").onchange = e => { const v = parseInt(e.target.value, 10); if (v >= 1) saveSetting("check_tol", v); };
+  if (!set) return;
+  $("stUse").onchange = e => { c.use = e.target.checked; api("/api/settings", {rstation: {use: c.use}}).catch(er => toast(er.message, true)); renderStCur(); renderLiveCode(); draw(); };
+  $("stForget").onclick = () => { saveSetting("rstation", {}); S.settings.rstation = {}; stGroups(); renderStCur(); renderLiveCode(); draw(); };
+}
+function stGroups() { const g = Object.assign({}, UI.groups); delete g.stcur; delete g.stnew; UI.groups = g; saveView(); renderGroups(); }     // open again what fits: the station in use, or a new one
+function checkHtml(k) {
+  if (!k) return "";
+  if (k.far) return '<div class="alert warn">No fixed point within 0.5 m of the measured point. The nearest is ' + esc(k.name) + ", " + k.dL.toFixed(2) + " m away.</div>";
+  return '<div class="alert ' + (k.ok ? "info" : "warn") + '">' + (k.ok ? "✓" : "✗") + " <b>" + esc(k.name) + "</b>, " + esc(k.time) + ": position " + MM(k.dL) + ", height " + MM(k.dH) +
+    (k.ok ? "" : "<br>More than " + k.tol + " mm. " + (k.since ? k.since + (k.since === 1 ? " point was" : " points were") + " measured since the last good check or since the station was set. " : "") + (k.dL * 1000 <= k.tol ? "Only the height is off: is the reflector height right?" : "If the instrument was moved, set the station again.")) + "</div>";
+}
+function checkDone(k) { sound(k.ok ? SND.ok : SND.warn); if (!k.far) S.check = k; renderLiveCode(); if (UI.tab === "station") renderStCur(); else renderGroups(); if (k.far && $("stChk")) $("stChk").innerHTML = checkHtml(k); if (UI.tab !== "station" || !k.ok) toast(k.far ? "No fixed point near the measured point" : k.name + ": position " + MM(k.dL) + ", height " + MM(k.dH), !k.ok); }
+async function stCheck() {
+  if (!S.running) { toast("Start recording first", true); return; }
+  if (STN.wait) { toast("Another point is still being measured", true); return; }
+  const b = $("stCheck"); STN.wait = "check"; b.disabled = true; b.textContent = "Measuring…";
+  try {
+    const k = (await api("/api/station/check", {})).c;
+    if (k.wait) { STN.key = true; pickBar("Aim at a fixed point and release the measurement on the instrument"); } else { stWaitEnd(); checkDone(k); }
+  } catch (e) { stWaitEnd(); toast(e.message, true); }
+  if ($("stCheck")) { $("stCheck").disabled = false; $("stCheck").textContent = "Check on a fixed point"; }
 }
 function stPoints() {
   return STN.pts.filter(p => p.use !== false && p.sd).map(p => ({name: p.name || "P" + (STN.pts.indexOf(p) + 1), E: stNum(p.E), N: stNum(p.N), H: stNum(p.H), hz: p.hz, v: p.v, sd: p.sd, hr: p.hr}));
 }
 async function stCompute() {
-  STN.res = null; STN.err = "";
+  clearTimeout(STN.t); STN.res = null; STN.err = ""; const q = STN.q = (STN.q || 0) + 1;     // only the latest call counts
   const pts = stPoints(), hi = stNum($("stHi").value) ?? 0;
   if (pts.some(p => p.E == null || p.N == null || Number.isNaN(p.E) || Number.isNaN(p.N) || Number.isNaN(p.H))) STN.err = "Every measured point needs its E and N as numbers.";
   else if (Number.isNaN(hi)) STN.err = "The instrument height as a number, or empty.";
   else if (pts.length >= 2) {
-    try { STN.res = (await api("/api/station/compute", {points: pts, hi})).r; } catch (e) { STN.err = e.message; }
-  } else if (pts.length) STN.err = "Measure at least two known points.";
+    let r = null, err = ""; try { r = (await api("/api/station/compute", {points: pts, hi})).r; } catch (e) { err = e.message; }
+    if (q !== STN.q) return; STN.res = r; STN.err = err;
+  }
   renderStRes(); draw();
 }
-$("stPts").addEventListener("change", e => {
-  const el = e.target, d = el.closest(".stp"); if (!d) return; const p = STN.pts[+d.dataset.i], f = el.dataset.f;
-  if (f === "use") p.use = el.checked; else if (f) p[f] = el.value.trim();
-  renderStation(); stCompute();
+// typed values are kept at once and the fields are never rebuilt while typing: a click on Measure right after it must arrive
+$("stPts").addEventListener("input", e => {
+  const el = e.target, d = el.closest(".stp"), f = el.dataset.f; if (!d || !f) return;
+  const p = STN.pts[+d.dataset.i]; p[f] = f === "use" ? el.checked : el.value.trim();
+  const k = f === "name" && knownPoints().get(p.name);
+  if (k) [["E", 1], ["N", 2], ["H", 3]].forEach(([c, q]) => { p[c] = c === "H" && !hasZ(+k[q]) ? "" : k[q]; d.querySelector('[data-f="' + c + '"]').value = p[c]; });
+  if (f === "use") stStatus();
+  clearTimeout(STN.t); STN.t = setTimeout(stCompute, 250);
 });
+$("stPts").addEventListener("focusin", e => { if (e.target.dataset.f === "name") $("stKnown").innerHTML = [...knownPoints().keys()].slice(-400).map(n => '<option value="' + esc(n) + '">').join(""); });
 $("stPts").addEventListener("click", async e => {
   const b = e.target.closest("button"), d = e.target.closest(".stp"); if (!b || !d) return; const i = +d.dataset.i, p = STN.pts[i];
-  if (b.dataset.a === "del") { STN.pts.splice(i, 1); STN.pick = -1; renderStation(); stCompute(); }
-  else if (b.dataset.a === "pick") { STN.pick = STN.pick === i ? -1 : i; cv.style.cursor = STN.pick >= 0 ? "crosshair" : ""; renderStation(); if (STN.pick >= 0) toast("Click the known point in the plan"); }
+  if (b.dataset.a === "del") { STN.pts.splice(i, 1); renderStation(); stCompute(); }
+  else if (b.dataset.a === "ed") { p.ed = !p.ed; renderStation(); }
   else if (b.dataset.a === "meas") {
-    b.disabled = true; b.textContent = "…";
-    try { const m = (await api("/api/station/measure", {})).m; Object.assign(p, m, {hr: +S.settings.target_h || 0}); } catch (er) { toast(er.message, true); }
-    renderStation(); stCompute();
+    if (!S.running) { toast("Start recording first", true); return; }
+    if (STN.wait) { toast("Another known point is still being measured", true); return; }
+    STN.wait = p; stStatus();
+    try {
+      const m = (await api("/api/station/measure", {})).m;
+      if (m.wait) { STN.key = true; if (STN.pick < 0) pickBar(KEYTXT); } else stTake(p, m);
+    } catch (er) { stWaitEnd(); stStatus(); toast(er.message, true); }
   }
 });
 $("stTest").onclick = async () => {
@@ -12241,62 +14374,80 @@ $("stTest").onclick = async () => {
   try { toast((await api("/api/remote/test", {})).msg); } catch (e) { toast(e.message, true); }
   b.disabled = false; b.textContent = "Test connection";
 };
-$("stAdd").onclick = () => { STN.pts.push({use: true}); renderStation(); };
-$("stPick").onclick = () => { STN.pts.push({use: true}); STN.pick = STN.pts.length - 1; cv.style.cursor = "crosshair"; renderStation(); toast("Click the known point in the plan"); };
+function stAdd(p) { STN.pts.push(Object.assign({use: true}, p)); renderStation(); }
+$("stAdd").onclick = () => { stAdd({ed: true}); $("stPts").lastChild.querySelector('[data-f="name"]').focus(); };
+$("stChips").onclick = e => { const b = e.target.closest("button"), f = b && S.settings.fixed.find(x => x.name === b.dataset.n); if (f) stAdd({name: f.name, E: f.E, N: f.N, H: f.H == null ? "" : f.H}); };
+$("stPick").onclick = () => stPick(STN.pick >= 0 ? -1 : STN.pts.length);     // the point is made by the click
 $("stHi").addEventListener("change", e => { STN.hi = e.target.value; stCompute(); });
-$("stHr").addEventListener("change", e => { const v = stNum(e.target.value); if (v == null || Number.isNaN(v)) return; saveSetting("target_h", v); });
+$("stTgt").onclick = targetDialog;
 $("stSet").onclick = async () => {
+  await stCompute();     // from the values as they are now, also those typed or measured a moment ago
   const r = STN.res; if (!r) { toast("Compute the station first: at least two measured known points", true); return; }
-  const st = {E: r.E, N: r.N, H: r.H, hi: r.hi, ori: r.ori};
-  if (st.H == null) { const t = stNum($("stHtyped") && $("stHtyped").value); if (t == null || Number.isNaN(t)) { toast("Type the station height", true); return; } st.H = t; }
+  const st = {E: r.E, N: r.N, H: r.H, hi: r.hi, ori: r.ori, sPos: r.sPos, sHmean: r.sHmean, sOri: r.sOri};
+  const points = stPoints().map((p, i) => Object.assign({}, r.residuals[i], {name: p.name, E: p.E, N: p.N, H: p.H, hr: p.hr}));
+  if (st.H == null) { const t = stNum(STN.H); if (t == null || Number.isNaN(t)) { toast("Type the station height", true); return; } st.H = t; }
   const push = S.remote && $("stPush").checked;
   if (push) { $("stSet").disabled = true; $("stSet").textContent = "Do not touch the instrument…"; }
-  try { const j = await api("/api/station/set", {name: $("stName").value, st, push}); if (j.st.on_instrument) { STN.res = null; STN.pts.forEach(p => { delete p.sd; }); } /* its circle reads azimuths now */ S.settings.rstation = j.st; toast("Station " + j.st.name + " set" + (j.st.on_instrument ? ", also on the instrument" : j.st.push_error ? " in AS4Field only - " + j.st.push_error : ""), !!j.st.push_error); renderStation(); draw(); } catch (e) { toast(e.message, true); }
-  $("stSet").disabled = false; $("stSet").textContent = "Set station";
+  try {
+    const n = (await api("/api/station/set", {name: $("stName").value, st, push, points})).st;
+    STN.res = null; STN.pts.forEach(p => { delete p.sd; });     // the next station starts with readings of its own
+    S.settings.rstation = n; S.check = null; STN.H = ""; $("stName").value = "";
+    toast("Station " + n.name + " set" + (n.on_instrument ? ", also on the instrument" : n.push_error ? " in AS4Field; not on the instrument: " + n.push_error : ""), !!n.push_error);
+  } catch (e) { toast(e.message, true); }
+  $("stSet").textContent = "Set station"; if (!STN.res) stGroups();
+  renderStation(); renderLiveCode(); draw();
 };
-function stPickAt(px, py) {
-  const s = editSnap(px, py);
-  if (!s || s.snap !== "point") { toast("No point here - zoom in or type the coordinates", true); return; }
-  const p = STN.pts[STN.pick]; if (!p) return;
-  const own = s.lab && PLAN.rows.some(r => r[0] === s.lab);
-  Object.assign(p, {name: own ? s.lab : (p.name || "P" + (STN.pick + 1)), E: fmt(s.x, 4), N: fmt(s.y, 4), H: hasZ(s.z) ? fmt(s.z, 4) : ""});
-  STN.pick = -1; cv.style.cursor = ""; renderStation(); stCompute();
+function stPickAt(px, py, radius) {
+  const s = editSnap(px, py, -1, radius), fix = STN.pick === FIXPICK, stk = STN.pick === STKPICK;
+  if (!s || s.snap !== "point") { toast("No point here - click nearer to a point or a corner, or zoom in", true); return; }
+  if (stk) { stPick(-1); stakeAdd({name: PLAN.rows.some(r => r[0] === s.lab) || s.fix ? s.lab : "", E: s.x, N: s.y, H: s.z}); return; }
+  if (fix) { stPick(-1); fixDialog((s.fix && S.settings.fixed.find(f => f.name === s.lab)) || {name: PLAN.rows.some(r => r[0] === s.lab) ? s.lab : "", E: s.x, N: s.y, H: hasZ(s.z) ? s.z : null}); return; }
+  const own = s.fix || s.lab && PLAN.rows.some(r => r[0] === s.lab);
+  const p = {name: own ? s.lab : "P" + (STN.pick + 1), E: s.x.toFixed(4), N: s.y.toFixed(4), H: hasZ(s.z) ? s.z.toFixed(4) : ""};
+  stPick(-1); if (stFocus()) document.activeElement.blur(); stAdd(p);
 }
 function drawStation() {
   if (M3.on || !S) return;
   const tri = (x, y, r) => { ctx.beginPath(); ctx.moveTo(x, y - r); ctx.lineTo(x + r * .87, y + r / 2); ctx.lineTo(x - r * .87, y + r / 2); ctx.closePath(); };
   ctx.save(); ctx.lineWidth = 2; ctx.strokeStyle = "#e0662f"; ctx.fillStyle = "#e0662f"; ctx.font = "600 11px system-ui,sans-serif";
+  if (STN.pick >= 0 && STN.ghost) { const x = sx(STN.ghost.x), y = sy(STN.ghost.y); ctx.beginPath(); ctx.arc(x, y, 11, 0, 7); ctx.stroke(); if (STN.ghost.lab) ctx.fillText(STN.ghost.lab, x + 14, y + 4); }
   if (UI.tab === "station") STN.pts.forEach((p, i) => {
     const E = stNum(p.E), N = stNum(p.N); if (E == null || N == null || Number.isNaN(E) || Number.isNaN(N)) return;
-    const x = sx(E), y = sy(N); tri(x, y, 9); ctx.stroke(); ctx.fillText(String(i + 1), x + 9, y - 7);
+    const x = sx(E), y = sy(N); tri(x, y, 9); ctx.stroke(); label(p.name || "P" + (i + 1), x + 11, y, "#e0662f", 12, 0, "left", false, true);
     const used = STN.pts.filter(q => q.use !== false && q.sd), rr = STN.res && used.includes(p) && STN.res.residuals[used.indexOf(p)];
     if (rr && rr.dL > 0) { const k = Math.min(40, rr.dL * 2000) / rr.dL; ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + rr.dE * k, y - rr.dN * k); ctx.stroke(); }   // residual: 2 px per mm
   });
   const c = UI.tab === "station" && STN.res ? STN.res : (S.settings.rstation && S.settings.rstation.E != null && S.settings.rstation.use !== false ? S.settings.rstation : null);
-  if (c) { const x = sx(c.E), y = sy(c.N); tri(x, y, 11); ctx.globalAlpha = .25; ctx.fill(); ctx.globalAlpha = 1; ctx.stroke(); ctx.beginPath(); ctx.arc(x, y, 2.5, 0, 7); ctx.fill(); if (c.name) ctx.fillText(c.name, x + 12, y + 4); }
+  if (c) { const x = sx(c.E), y = sy(c.N); tri(x, y, 11); ctx.globalAlpha = .25; ctx.fill(); ctx.globalAlpha = 1; ctx.stroke(); ctx.beginPath(); ctx.arc(x, y, 2.5, 0, 7); ctx.fill(); if (c.name) label(c.name, x + 12, y, "#e0662f", 11); }     // the setup point of the file may name it already
   ctx.restore();
 }
 /* ======================= drawer: rows, log, raw ======================= */
-function renderRows() {
-  const q = $("search").value.trim().toLowerCase(), out = [];
-  const n = PLAN.rows.length;
-  for (let i = n - 1; i >= 0; i--) {
-    const r = PLAN.rows[i]; if (q && !r[0].toLowerCase().includes(q) && !r[4].toLowerCase().includes(q)) continue;
-    const inf = PLAN.info[i] || {}, notes = (inf.notes || []).filter(t => !/^no ArchSurv/.test(t));
-    out.push('<tr data-i="' + i + '"' + (sel && sel.row === i ? ' class="sel"' : "") + '><td class="muted">' + (i + 1) + '</td><td class="idc">' + esc(r[0]) +
-      (notes.length ? '<div class="sub' + (notes.some(t => /^gap/.test(t)) ? " warn" : "") + '">' + esc(notes.join(" · ")) + "</div>" : "") +
-      '</td><td>' + typeTag(i, inf) + "</td>" + [1, 2, 3].map(c => '<td class="num' + (EDIT && PLAN.editable ? ' ed" data-c="' + c + '" title="Double-click: change' : "") + '">' + esc(r[c]) + "</td>").join("") + '<td class="cd">' + esc(r[4]) + "</td></tr>");
-    if (out.length >= 3000) break;
-  }
-  $("rows").innerHTML = out.join("");
-  $("noRows").style.display = n ? "none" : "";
-  $("rowsInfo").textContent = n ? n + " points · " + ((PLAN.counts && PLAN.counts.geom) || 0) + " lines & polygons" : "";
+let ROWL = [], ROWN = 0, rowsOld = true;     // rows that fit the search (newest first), how many are in the page
+function rowHtml(i) {
+  const r = PLAN.rows[i], inf = PLAN.info[i] || {}, notes = (inf.notes || []).filter(t => !/^no ArchSurv/.test(t));
+  return '<tr data-i="' + i + '"><td class="muted">' + (i + 1) + '</td><td class="idc">' + esc(r[0]) +
+    (notes.length ? '<div class="sub' + (notes.some(t => /^gap|used/.test(t)) ? " warn" : "") + '">' + esc(notes.join(" · ")) + "</div>" : "") +
+    '</td><td>' + typeTag(i, inf) + "</td>" + [1, 2, 3].map(c => '<td class="num' + (EDIT && PLAN.editable ? ' ed" data-c="' + c + '" title="Double-click: change' : "") + '">' + esc(r[c]) + "</td>").join("") + '<td class="cd">' + esc(r[4]) + "</td></tr>";
 }
-$("rows").addEventListener("click", e => { const tr = e.target.closest("tr"); if (tr) selectRow(+tr.dataset.i, true); });
+function moreRows(upto) {
+  if (ROWN >= ROWL.length) return;
+  const to = Math.min(ROWL.length, Math.max(upto || 0, ROWN + 150));
+  $("rows").insertAdjacentHTML("beforeend", ROWL.slice(ROWN, to).map(rowHtml).join("")); ROWN = to; if (sel) highlightRow();
+}
+function renderRows() {
+  const n = PLAN.rows.length;
+  $("noRows").style.display = n ? "none" : "";
+  drawerInfo(); rowsOld = !UI.drawer || UI.dtab !== "rows"; if (rowsOld) return;     // drawn when it is opened
+  const q = $("search").value.trim().toLowerCase(); ROWL = [];
+  for (let i = n - 1; i >= 0; i--) { const r = PLAN.rows[i]; if (!q || r[0].toLowerCase().includes(q) || r[4].toLowerCase().includes(q)) ROWL.push(i); }
+  $("rows").innerHTML = ""; ROWN = 0; moreRows();
+}
+$("dRows").addEventListener("scroll", () => { const b = $("dRows"); if (b.scrollTop + b.clientHeight > b.scrollHeight - 600) moreRows(); }, {passive: true});
+$("rows").addEventListener("click", e => { const tr = e.target.closest("tr"); if (tr && !e.target.closest("input") && !popStays()) selectRow(+tr.dataset.i, true, "", false); });
 $("rows").addEventListener("dblclick", e => {
   const tr = e.target.closest("tr"); if (!tr) return;
   const td = e.target.closest("td.ed"); if (td && EDIT) { cellEdit(td, +tr.dataset.i, +td.dataset.c); return; }
-  editId(+tr.dataset.i, !!e.target.closest("td.cd"));
+  const c = e.target.closest("td"); selectRow(+tr.dataset.i, true, ["id", "id", "id", "x", "y", "z", "code"][c ? c.cellIndex : 0], false);
 });
 // edit mode: a coordinate typed into the table (the height above all); written like a moved point
 function cellEdit(td, i, c) {
@@ -12316,10 +14467,15 @@ function cellEdit(td, i, c) {
   inp.addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); finish(true); } else if (e.key === "Escape") { e.stopPropagation(); finish(false); } else if (e.key === "Tab") { e.preventDefault(); finish(true).then(() => { const nx = td.parentNode.querySelector('td.ed[data-c="' + (c % 3 + 1) + '"]'); if (nx) cellEdit(nx, i, c % 3 + 1); }); } });
   inp.addEventListener("blur", () => finish(true));
 }
-$("search").addEventListener("input", () => UI.dtab === "db" ? renderDbRows() : renderRows());
+$("search").addEventListener("input", () => UI.dtab === "db" ? renderDbRows() : UI.dtab === "finds" ? renderFinds() : renderRows());
 function highlightRow(scroll) {
   document.querySelectorAll("#rows tr.sel").forEach(t => t.classList.remove("sel"));
-  if (sel && sel.row != null) { const tr = document.querySelector('#rows tr[data-i="' + sel.row + '"]'); if (tr) { tr.classList.add("sel"); if (scroll) tr.scrollIntoView({block: "nearest"}); } }
+  const L = !sel ? [] : sel.row != null ? [sel.row] : sel.line ? rowsOf([sel.line]).reverse() : []; if (!L.length || rowsOld) return;     // as in the list: the newest first
+  if (scroll) { const k = ROWL.indexOf(L[0]); if (k >= ROWN) moreRows(k + 20); }
+  L.forEach((i, k) => {
+    const tr = document.querySelector('#rows tr[data-i="' + i + '"]'); if (!tr) return; tr.classList.add("sel");
+    if (scroll && !k) { const b = $("dRows"), y = tr.offsetTop - b.scrollTop; if (y < 34 || y + tr.offsetHeight > b.clientHeight) b.scrollTop = tr.offsetTop - b.clientHeight / 2; }     // jump to it, if it is not in sight
+  });
 }
 const logHtml = (e) => '<li class="' + esc(e.level) + '"><span class="lv"></span><time>' + esc(e.t) + "</time><span>" + esc(e.text) + "</span></li>";
 const rawHtml = (e) => "<li><time>" + esc(e.t) + '</time><span style="overflow-wrap:anywhere">' + esc(e.line) + "</span></li>";
@@ -12337,8 +14493,7 @@ function renderLayerNames() {
   $("lnColBox").style.display = DBD.headers.length ? "" : "none";
   $("dbColsList").innerHTML = dbSorted().map(h => '<option value="' + esc(h) + '">').join("");
   const ex = [...LYR.values()].filter(L => !L.special).slice(0, 3).map(L => L.name);
-  $("lnPreview").innerHTML = (own.field ? "Own naming (the AS4CAD settings say <b>" + esc(LY.cad_field || "ID") + "</b>)." : "As AS4CAD: <b>" + esc(LY.field === "Template" ? "Template " + LY.tpl : LY.field) + "</b>.") +
-    (ex.length ? " Now: " + ex.map(n => "<code>" + esc(n) + "</code>").join(", ") + (LYR.size > 3 ? " …" : "") : "") + " Used in the layer panel and the DXF.";
+  $("lnPreview").innerHTML = (own.field ? "" : "<b>" + esc(LY.field === "Template" ? LY.tpl : LY.field) + "</b>" + (ex.length ? ": " : "")) + ex.map(n => "<code>" + esc(n) + "</code>").join(", ") + (LYR.size > 3 ? " …" : "");
 }
 let lnT = null;
 async function saveLayerNames() {
@@ -12437,8 +14592,8 @@ $("symZoomReset").onclick = () => { S.settings.sym_zoom = {}; api("/api/settings
 $("codesFrom").addEventListener("click", async () => {
   try { const j = await api("/api/edit/codesfrom", {}); if (!j.cancelled) toast(j.msg); } catch (e) { toast(e.message, true); }
 });
-/* ======================= the database as a table (drawer) ======================= */
-let DBSEL = -1, FEATS = null;
+/* ======================= the table of features (drawer): what is measured, the feature sheet, the database ======================= */
+let FSEL = null, FEATS = null, FT = {headers: [], key: "", all: []};     // FT.all: [feature number, cells]
 function itemFeature(it) {
   if (it.f != null && it.f !== "") return parseInt(it.f, 10);
   const r = PLAN.rows[it.k === "line" ? it.rows[0] : it.row], d = r && parseId(r[0]); return d ? d.n : null;
@@ -12446,43 +14601,59 @@ function itemFeature(it) {
 function featIndex() {      // feature number -> its items in the plan
   if (FEATS && FEATS.v === PLAN.v && FEATS.n === PLAN.items.length) return FEATS.m;
   const m = new Map();
-  for (const it of PLAN.items) { if (it.k === "pt" && (it.t === "vertex" || it.t === "station")) continue; const n = itemFeature(it); if (n == null) continue; if (!m.has(n)) m.set(n, []); m.get(n).push(it); }
+  for (const it of PLAN.items) { if (it.k === "pt" && (it.t === "station" || it.t === "vertex" && PLAN.info[it.row].geom)) continue; const n = itemFeature(it); if (n == null) continue; if (!m.has(n)) m.set(n, []); m.get(n).push(it); }
   FEATS = {v: PLAN.v, n: PLAN.items.length, m}; return m;
 }
-// columns of the database table: order and hidden ones kept (UI.dbcols), a filter per column
+function featFacts(n) {     // what is measured of a feature in this file: [how many of what, max H, min H]
+  const c = {}, its = featIndex().get(n) || [], e = its.length && featRange(String(n).padStart(4, "0"));
+  for (const it of its) if (!(it.k === "pt" && PLAN.info[it.row].kind === "posthole")) { const g = it.k === "pt" ? it.t : GKIND(it); c[g] = (c[g] || 0) + 1; }
+  return [countText(c), e ? fmt(e[0]) : "", e ? fmt(e[1]) : ""];
+}
+function buildFeatures() {
+  const H = DBD.headers, k = H.indexOf(DBD.key), rest = H.map((h, i) => i).filter(i => i !== k), have = new Set();
+  const all = (DBD.all || []).map(([n, r]) => { have.add(n); return [n, [k >= 0 ? r[k] : ""].concat(featFacts(n), rest.map(i => r[i]))]; });
+  for (const n of featIndex().keys()) if (!have.has(n)) all.push([n, [String(n)].concat(featFacts(n), rest.map(() => ""))]);
+  all.sort((a, b) => (a[0] == null) - (b[0] == null) || a[0] - b[0]);
+  const key = DBD.key || "Feature"; FT = {key, all, headers: [key].concat(["Measured", "Max H", "Min H"].map(h => H.includes(h) ? h + " (survey)" : h), rest.map(i => H[i]))};
+}
+// order of the columns and hidden ones are kept (UI.dbcols), a filter per column
 let DBFILT = {};
 function dbCols() {
-  const st = UI.dbcols || {}, H = DBD.headers, key = H.indexOf(DBD.key);
-  const order = (st.order || []).filter(h => H.includes(h));
-  const base = key >= 0 ? [DBD.key].concat(H.filter(h => h !== DBD.key)) : H.slice();
-  for (const h of base) if (!order.includes(h)) order.push(h);
+  const st = UI.dbcols || {}, H = FT.headers, order = (st.order || []).filter(h => H.includes(h));
+  H.forEach((h, i) => { if (!order.includes(h)) order.splice(i < 4 ? i : order.length, 0, h); });
   return order.filter(h => !(st.hidden || []).includes(h)).map(h => H.indexOf(h));
 }
 function saveDbCols(st) { UI.dbcols = st; saveView(); renderDbTable(true); }
+const cellText = v => String(v == null ? "" : v);
+function ownCell(n, h, v) { return n != null && SH.fields.some(f => f[0] === h) && (v === "" || v === ((SH.features[n] || {})[h] || "")); }     // written in the feature sheet, not in the database
 function renderDbTable(head) {
   if (UI.dtab !== "db") return;
-  const all = DBD.all || [], cols = dbCols();
-  $("dtabDb").textContent = all.length ? "Database (" + all.length + ")" : "Database";
-  $("noDb").style.display = all.length ? "none" : "";
-  $("dbColsBtn").classList.toggle("hidden", !all.length);
+  buildFeatures(); const cols = dbCols(), body = $("dbRows");
+  if (body.contains(document.activeElement)) {     // somebody writes there: only the other cells
+    const by = new Map(FT.all.map(x => [String(x[0]), x[1]]));
+    body.querySelectorAll("tr").forEach(tr => { const r = by.get(tr.dataset.n); if (r) cols.forEach((i, c) => { const td = tr.children[c], v = cellText(r[i]); if (c && td && td !== document.activeElement && td.textContent !== v) td.textContent = v; }); });
+    return;
+  }
+  $("noDb").style.display = FT.all.length ? "none" : "";
   if (head !== false || !$("dbHead").children.length) {
-    $("dbHead").innerHTML = all.length ? "<tr>" + cols.map(i => '<th draggable="true" data-col="' + esc(DBD.headers[i]) + '" title="Drag to move the column">' + esc(DBD.headers[i]) + "</th>").join("") + "</tr>" +
-      '<tr class="dbf">' + cols.map(i => '<th><input type="text" data-f="' + esc(DBD.headers[i]) + '" value="' + esc(DBFILT[DBD.headers[i]] || "") + '" placeholder="filter"></th>').join("") + "</tr>" : "";
+    $("dbHead").innerHTML = FT.all.length ? "<tr>" + cols.map(i => '<th draggable="true" data-col="' + esc(FT.headers[i]) + '" title="Drag to move the column">' + esc(FT.headers[i]) + "</th>").join("") + "</tr>" +
+      '<tr class="dbf">' + cols.map(i => '<th><input type="text" data-f="' + esc(FT.headers[i]) + '" value="' + esc(DBFILT[FT.headers[i]] || "") + '" placeholder="filter"></th>').join("") + "</tr>" : "";
   }
   renderDbRows();
 }
 function renderDbRows() {
-  const all = DBD.all || [], fi = featIndex(), cols = dbCols(), q = $("search").value.trim().toLowerCase();
-  const fl = Object.entries(DBFILT).filter(([h, v]) => v && DBD.headers.includes(h)).map(([h, v]) => [DBD.headers.indexOf(h), v.toLowerCase()]);
-  const out = [];
-  for (let k = 0; k < all.length && out.length < 3000; k++) {
-    const [n, r] = all[k], txt = (v) => String(v == null ? "" : v).toLowerCase();
-    if (q && !r.some(v => txt(v).includes(q))) continue;
-    if (fl.some(([i, v]) => !txt(r[i]).includes(v))) continue;
-    out.push('<tr data-k="' + k + '" class="' + (fi.has(n) ? "" : "off") + (k === DBSEL ? " sel" : "") + '" title="' + (fi.has(n) ? "Feature " + n + " in this survey" : "not in this survey") + '">' +
-      cols.map(i => "<td>" + esc(r[i] == null ? "" : String(r[i]).slice(0, 120)) + "</td>").join("") + "</tr>");
+  const fi = featIndex(), cols = dbCols(), q = $("search").value.trim().toLowerCase(), own = !UI.ftall && fi.size > 0, out = []; let n = 0, left = 0;
+  const fl = Object.entries(DBFILT).filter(([h, v]) => v && FT.headers.includes(h)).map(([h, v]) => [FT.headers.indexOf(h), v.toLowerCase()]);
+  for (const [f, r] of FT.all) {
+    const here = fi.has(f), txt = v => cellText(v).toLowerCase(); if (own && !here) { left++; continue; }
+    if (q && !r.some(v => txt(v).includes(q)) || fl.some(([i, v]) => !txt(r[i]).includes(v))) continue;
+    if (++n > 2000) continue;
+    out.push("<tr" + (f == null ? "" : ' data-n="' + f + '"') + ' class="' + (here ? "" : "off") + (f != null && f === FSEL ? " sel" : "") + '"' + (here ? "" : ' title="not in this survey file"') + ">" + cols.map((i, c) => {
+      const v = cellText(r[i]), h = FT.headers[i];
+      return c === 0 && f != null ? "<td><b>" + esc(v) + '</b> <button class="mini" data-sh title="Feature sheet">✎</button></td>' : ownCell(f, h, v) ? '<td class="ed" data-h="' + esc(h) + '">' + esc(v) + "</td>" : '<td title="' + esc(v) + '">' + esc(v.slice(0, 120)) + "</td>";
+    }).join("") + "</tr>");
   }
-  $("dbRows").innerHTML = out.join("");
+  $("dbRows").innerHTML = out.join(""); FT.info = n + (n === 1 ? " feature" : " features") + (left ? " · " + left + " more, not in this file" : "") + (n > 2000 ? " · the first 2000 are shown" : ""); drawerInfo();
 }
 $("dbHead").addEventListener("input", e => { const f = e.target.closest("[data-f]"); if (f) { DBFILT[f.dataset.f] = f.value; renderDbRows(); } });
 let dbDrag = null;
@@ -12490,46 +14661,499 @@ $("dbHead").addEventListener("dragstart", e => { const th = e.target.closest("[d
 $("dbHead").addEventListener("dragover", e => { if (dbDrag && e.target.closest("[data-col]")) e.preventDefault(); });
 $("dbHead").addEventListener("drop", e => {
   const th = e.target.closest("[data-col]"); if (!th || !dbDrag || th.dataset.col === dbDrag) return; e.preventDefault();
-  const order = dbCols().map(i => DBD.headers[i]), st = Object.assign({}, UI.dbcols);
-  const hidden = (st.hidden || []).filter(h => DBD.headers.includes(h));
+  const order = dbCols().map(i => FT.headers[i]), st = Object.assign({}, UI.dbcols), hidden = (st.hidden || []).filter(h => FT.headers.includes(h));
   const from = order.indexOf(dbDrag); order.splice(from, 1);
   const r = th.getBoundingClientRect(), to = order.indexOf(th.dataset.col) + (e.clientX > r.left + r.width / 2 ? 1 : 0);
   order.splice(to, 0, dbDrag); st.order = order.concat(hidden); dbDrag = null; saveDbCols(st);
 });
 $("dbColsBtn").onclick = () => {
-  const st = UI.dbcols || {}, hidden = st.hidden || [], shown = dbCols().map(i => DBD.headers[i]);
-  const list = shown.concat(DBD.headers.filter(h => !shown.includes(h)));
-  const pop = placePop('<h4>Columns</h4><div class="subs" style="max-height:300px;overflow:auto">' + list.map(h => '<label class="sub"><input type="checkbox" data-hc="' + esc(h) + '"' + (hidden.includes(h) ? "" : " checked") + ">" + esc(h) + (h === DBD.key ? ' <span class="n">feature no.</span>' : "") + "</label>").join("") + "</div>" +
-    '<div class="btns"><button class="btn" data-a="all">Show all</button><button class="btn" data-a="reset">Original order</button></div>', W - 260, H - 40);
-  pop.addEventListener("change", e => { const c = e.target.closest("[data-hc]"); if (!c) return; const s2 = Object.assign({}, UI.dbcols); const hd = new Set(s2.hidden || []); c.checked ? hd.delete(c.dataset.hc) : hd.add(c.dataset.hc); s2.hidden = [...hd]; saveDbCols(s2); });
-  pop.querySelector('[data-a="all"]').onclick = () => { saveDbCols(Object.assign({}, UI.dbcols, {hidden: []})); closePop(); };
-  pop.querySelector('[data-a="reset"]').onclick = () => { saveDbCols(Object.assign({}, UI.dbcols, {order: []})); closePop(); };
+  const st = UI.dbcols || {}, hidden = st.hidden || [], shown = dbCols().map(i => FT.headers[i]), list = shown.concat(FT.headers.filter(h => !shown.includes(h)));
+  const tg = (a, t, on) => '<label class="toggle"><span>' + t + '</span><input type="checkbox" data-t="' + a + '"' + (on ? " checked" : "") + "></label>";
+  const pop = placePop("<h5>Table of features</h5>" + tg("own", "Only those of this file", !UI.ftall) + tg("zoom", "Zoom to the clicked feature", UI.dbzoom) + '<div class="subs" style="max-height:min(230px,34vh)">' + list.map(h => '<label class="sub"><input type="checkbox" data-hc="' + esc(h) + '"' + (hidden.includes(h) ? "" : " checked") + ">" + esc(h) + "</label>").join("") + "</div>" +
+    '<div class="btns"><button class="btn" data-a="all">Show all</button><button class="btn" data-a="reset">Original order</button></div><button class="btn" data-a="fields">Fields of the feature sheet…</button>', W - 290, H - 40);
+  pop.addEventListener("change", e => {
+    const c = e.target, t = c.dataset.t; if (t === "own") { UI.ftall = !c.checked; saveView(); renderDbRows(); return; } if (t === "zoom") { UI.dbzoom = c.checked; saveView(); if (c.checked && FSEL != null) dbSelect(FSEL); return; }
+    const s2 = Object.assign({}, UI.dbcols), hd = new Set(s2.hidden || []); c.checked ? hd.delete(c.dataset.hc) : hd.add(c.dataset.hc); s2.hidden = [...hd]; saveDbCols(s2);
+  });
+  popDo(pop, {all: () => { saveDbCols(Object.assign({}, UI.dbcols, {hidden: []})); closePop(); }, reset: () => { saveDbCols(Object.assign({}, UI.dbcols, {order: []})); closePop(); }, fields: () => { closePop(); fieldsDialog(); }});
 };
-function dbSelect(k, scroll) {
-  const all = DBD.all || []; if (!all[k]) return;
-  DBSEL = k; const n = all[k][0], its = featIndex().get(n) || [];
-  document.querySelectorAll("#dbRows tr.sel").forEach(t => t.classList.remove("sel"));
-  const tr = document.querySelector('#dbRows tr[data-k="' + k + '"]'); if (tr) { tr.classList.add("sel"); if (scroll) tr.scrollIntoView({block: "nearest"}); }
-  HL.clear(); for (const it of its) if (it.L) HL.add(it.L);
-  if (its.length && $("dbZoom").checked) fit(itemsBounds(its, 1));
-  $("cursor").textContent = its.length ? "Feature " + n + " · " + [...HL].join(", ") : "Feature " + (n == null ? "?" : n) + " is not in this survey";
+function dbSelect(n, scroll) {
+  FSEL = n; const its = featIndex().get(n) || [];
+  document.querySelectorAll("#dbRows tr").forEach(t => { const on = t.dataset.n === String(n); t.classList.toggle("sel", on); if (on && scroll) t.scrollIntoView({block: "nearest"}); });
+  HL.clear(); for (const it of its) if (it.L && it.t !== "vertex") HL.add(it.L);
+  if (its.length && UI.dbzoom) fit(itemsBounds(its, 1));
+  $("cursor").textContent = its.length ? "Feature " + n + " · " + [...HL].join(", ") : "Feature " + n + " is not in this survey";
   renderLayerPanel(); draw();
 }
-$("dbRows").addEventListener("click", e => { const tr = e.target.closest("tr"); if (tr) { dbSelect(+tr.dataset.k); $("dDb").focus({preventScroll: true}); } });
-$("dDb").addEventListener("keydown", e => {
-  if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return; e.preventDefault();
-  const trs = [...document.querySelectorAll("#dbRows tr")]; if (!trs.length) return;
-  let i = trs.findIndex(t => +t.dataset.k === DBSEL); i = i < 0 ? 0 : Math.max(0, Math.min(trs.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)));
-  dbSelect(+trs[i].dataset.k, true);
+$("dbRows").addEventListener("click", e => {
+  const tr = e.target.closest("tr[data-n]"); if (!tr) return; const n = +tr.dataset.n;
+  if (e.target.closest("[data-sh]")) { openSheet(n); return; }
+  dbSelect(n); if (!e.target.closest(".ed")) $("dDb").focus({preventScroll: true});
 });
-$("dbZoom").addEventListener("change", () => { UI.dbzoom = $("dbZoom").checked; saveView(); if (UI.dbzoom && DBSEL >= 0) dbSelect(DBSEL); });
+$("dbRows").addEventListener("dblclick", e => { const tr = e.target.closest("tr[data-n]"); if (tr && !e.target.closest(".ed")) openSheet(+tr.dataset.n); });
+$("dDb").addEventListener("keydown", e => {
+  if (e.key !== "ArrowDown" && e.key !== "ArrowUp" || e.target !== $("dDb")) return; e.preventDefault();
+  const trs = [...document.querySelectorAll("#dbRows tr[data-n]")]; if (!trs.length) return;
+  let i = trs.findIndex(t => +t.dataset.n === FSEL); i = i < 0 ? 0 : Math.max(0, Math.min(trs.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)));
+  dbSelect(+trs[i].dataset.n, true);
+});
+/* ---- cells to write in (class ed): a click, Tab, Enter and the arrows; written when the cell is left ---- */
+function cellTable(body, save, after) {
+  const into = td => { if (!td) return; open(td); td.focus(); getSelection().selectAllChildren(td); };
+  const open = td => { if (!td.isContentEditable) { td.contentEditable = "true"; td.dataset.was = td.textContent; } };
+  body.addEventListener("mousedown", e => { const td = e.target.closest(".ed"); if (td) open(td); });
+  body.addEventListener("keydown", e => {
+    const td = e.target.closest(".ed"), k = e.key; if (!td) return;
+    if (k === "Escape") { e.stopPropagation(); td.textContent = td.dataset.was; td.blur(); return; }
+    if (k !== "Enter" && k !== "Tab" && k !== "ArrowDown" && k !== "ArrowUp") return; e.preventDefault();
+    let to; if (k === "Tab") { const L = [...body.querySelectorAll(".ed")]; to = L[L.indexOf(td) + (e.shiftKey ? -1 : 1)]; } else { const tr = td.parentElement[k === "ArrowUp" ? "previousElementSibling" : "nextElementSibling"]; to = tr && tr.children[td.cellIndex]; }
+    if (to && to.classList.contains("ed")) into(to); else td.blur();
+  });
+  body.addEventListener("focusout", async e => {
+    const td = e.target.closest(".ed"); if (!td) return; td.removeAttribute("contenteditable");
+    const v = td.textContent.trim(), was = td.dataset.was || ""; td.textContent = v;
+    if (v !== was) { try { await save(td, v); } catch (er) { toast(er.message, true); td.textContent = was; } }
+    if (!body.contains(e.relatedTarget)) after();
+  });
+}
+cellTable($("dbRows"), async (td, v) => { const j = await api("/api/sheet/save", {n: +td.parentElement.dataset.n, values: {[td.dataset.h]: v}}); if (j.warn) toast(j.warn, true); }, () => renderDbTable(false));
 
+/* ======================= sounds: high = taken, two low = look at it, long low = lost or failed ======================= */
+let AC = null;
+const SND = {ok: [[1320, .11]], warn: [[440, .16], [440, .16]], err: [[220, .7]]};
+const isWarn = t => /^gap|used|without prism|its neighbours|point before|outside the limit/.test(t);
+function sound(seq) {
+  if (!S || !S.settings.sounds) return;
+  try {
+    AC = AC || new (window.AudioContext || window.webkitAudioContext)(); if (AC.state === "suspended") AC.resume();
+    let t = AC.currentTime + .02;
+    for (const [f, d] of seq) {
+      const o = AC.createOscillator(), g = AC.createGain(); o.frequency.value = f; o.connect(g); g.connect(AC.destination);
+      g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(.4, t + .01); g.gain.setValueAtTime(.4, t + d - .03); g.gain.linearRampToValueAtTime(0, t + d);
+      o.start(t); o.stop(t + d); t += d + .06;
+    }
+  } catch (e) {}
+}
+$("sndTest").onclick = () => { sound(SND.ok); setTimeout(() => sound(SND.warn), 700); setTimeout(() => sound(SND.err), 1600); };
+/* ---- the key that measures (a Bluetooth button or foot pedal sends one) ---- */
+const keyName = k => k === " " ? "Space" : k;
+function renderMeasuring() {
+  const s = S.settings, n = ((s.limit || {}).p || []).length;
+  $("measKey").value = s.meas_key ? keyName(s.meas_key) : ""; $("measKeyX").classList.toggle("hidden", !s.meas_key);
+  $("limInfo").textContent = n ? "The limit of the excavation has " + n + " corners." : "No limit of the excavation yet. Draw it, or take a polygon of the plan (click it, ⋯).";
+  $("limDraw").textContent = n ? "Draw it anew" : "Draw the limit"; $("limDel").classList.toggle("hidden", !n);
+}
+// a key pressed in the field is only proposed; it measures after "Use this key", and never while it is chosen
+let newKey = "";
+function proposeKey(k) {
+  newKey = k; $("measKeyNew").classList.toggle("hidden", !k);
+  $("measKeyNew").firstChild.innerHTML = 'Use the key <b class="mono">' + esc(keyName(k)) + "</b> to measure?";
+}
+$("measKey").onkeydown = e => {
+  if (e.key === "Tab" || /^(Shift|Control|Alt|Meta|Escape)$/.test(e.key)) return;
+  e.preventDefault(); e.stopPropagation(); if (!e.repeat) proposeKey(e.key);
+};
+$("measKey").onfocus = e => { e.target.value = "press a key…"; };
+$("measKey").onblur = renderMeasuring;
+$("measKeyOk").onclick = e => { e.currentTarget.blur(); saveSetting("meas_key", newKey); proposeKey(""); renderMeasuring(); };
+$("measKeyNo").onclick = () => proposeKey("");
+$("measKeyX").onclick = () => { saveSetting("meas_key", ""); proposeKey(""); renderMeasuring(); };
+/* ---- limit of the excavation ---- */
+function setLimit(p) { saveSetting("limit", p ? {p: p.map(q => [+(+q[0]).toFixed(3), +(+q[1]).toFixed(3)])} : {}); renderMeasuring(); draw(); toast(p ? "Limit of the excavation set: a point outside it gives a warning" : "Limit removed"); }
+$("limDraw").onclick = () => measOn(true, true);
+$("limDel").onclick = () => setLimit(null);
+function drawLimit() {
+  const p = S && (S.settings.limit || {}).p; if (!p || M3.on) return;
+  ctx.save(); ctx.strokeStyle = "#c2255c"; ctx.lineWidth = 1.4; ctx.setLineDash([10, 4, 2, 4]); ctx.beginPath(); p.forEach((q, i) => i ? ctx.lineTo(sx(q[0]), sy(q[1])) : ctx.moveTo(sx(q[0]), sy(q[1]))); ctx.closePath(); ctx.stroke(); ctx.restore();
+}
+/* ======================= feature sheet ======================= */
+let SH = {fields: [], find_fields: [], find_used: {}, features: {}};
+const SHK = {text: "Text", long: "Long text", above: "Above", below: "Below", cuts: "Cuts", cutby: "Cut by", same: "Same as"};
+function openSheet(n) {
+  n = parseInt(n, 10); if (!(n >= 0)) { toast("Which feature? Give a feature number first", true); return; }
+  closePop();
+  const e = SH.features[n] || {}, rel = k => !["text", "long"].includes(k);
+  const vals = f => [...new Set(Object.values(SH.features).map(x => x[f]).filter(Boolean))].sort(natCmp).slice(0, 200);
+  const m = featFacts(n);
+  modal('<h3>Feature ' + n + "</h3>" + (m[0] ? '<div class="hint">' + esc(m[0]) + (m[1] ? " · H " + m[2] + " – " + m[1] : "") + "</div>" : "") + '<div class="shf">' + SH.fields.map(([f, k], i) => '<label class="f' + (k === "long" ? " w" : "") + '">' + esc(f) +
+    (k === "long" ? '<textarea rows="2" data-i="' + i + '">' + esc(e[f]) + "</textarea>" : '<input type="text" data-i="' + i + '" autocomplete="off" value="' + esc(e[f]) + '"' + (rel(k) ? ' placeholder="numbers"' : ' list="shl' + i + '"') + ">" +
+      (rel(k) ? "" : '<datalist id="shl' + i + '">' + vals(f).map(v => '<option value="' + esc(v) + '">').join("") + "</datalist>")) + "</label>").join("") + "</div>" +
+    '<div class="hint">Nothing has to be filled in. The fields work in layer names, e.g. [' + esc((SH.fields.find(x => x[0] === "Dating") || SH.fields[0] || ["field"])[0]) + "], as colours, and go into GeoPackage and Shapefiles. All features at once: table under the plan, Features.</div>" +
+    (SH.path ? '<div class="hint" title="' + esc(SH.path) + '">Written into <b>' + esc(baseName(SH.path)) + "</b> in " + esc(folderOf(SH.path)) + "</div>" : "") +
+    '<div class="btns"><button class="btn" id="shFields">Fields…</button><button class="btn" id="mCancel">Cancel</button><button class="btn primary" id="mOk">Save</button></div>');
+  $("shFields").onclick = fieldsDialog; $("mCancel").onclick = closeModal;
+  $("mOk").onclick = async () => {
+    const values = {}; $("modal").querySelectorAll("[data-i]").forEach(x => { values[SH.fields[+x.dataset.i][0]] = x.value; });
+    try { const j = await api("/api/sheet/save", {n, values}); closeModal(); toast(j.warn || "Feature " + n + " saved", !!j.warn); } catch (er) { toast(er.message, true); }
+  };
+}
+function fieldsDialog() {
+  let F = SH.fields.map(([name, kind]) => ({name, kind, old: name})), G = SH.find_fields.map(name => ({name, old: name}));
+  const show = () => {
+    const row = (x, i, t) => '<div class="row" data-t="' + t + '" data-i="' + i + '"><input type="text" value="' + esc(x.name) + '" style="flex:1">' +
+      (t === "f" ? "<select>" + Object.entries(SHK).map(([k, v]) => '<option value="' + k + '"' + (k === x.kind ? " selected" : "") + ">" + v + "</option>").join("") + "</select>" : "") + '<button class="mini" data-a="up" title="Up">↑</button><button class="mini" data-a="del" title="Remove">✕</button></div>';
+    modal('<h3>Fields</h3><div class="hint">Of the feature sheet. Relations take feature numbers; the other side is filled in by itself.</div><div class="fldl">' + F.map((x, i) => row(x, i, "f")).join("") + '</div><button class="btn" id="fAdd">+ Field</button>' +
+      '<div class="hint">Of finds and samples</div><div class="fldl">' + G.map((x, i) => row(x, i, "g")).join("") + '</div><button class="btn" id="gAdd">+ Field</button><div id="fldWarn"></div>' +
+      '<div class="btns"><button class="btn" id="mCancel">Cancel</button><button class="btn primary" id="mOk">Save</button></div>');
+    $("modal").querySelectorAll(".fldl .row").forEach(d => {
+      const L = d.dataset.t === "f" ? F : G, i = +d.dataset.i;
+      d.querySelector("input").oninput = e => { L[i].name = e.target.value.trim(); };
+      if (d.querySelector("select")) d.querySelector("select").onchange = e => { L[i].kind = e.target.value; };
+      d.querySelector('[data-a="up"]').onclick = () => { if (i) { [L[i - 1], L[i]] = [L[i], L[i - 1]]; show(); } };
+      d.querySelector('[data-a="del"]').onclick = () => { L.splice(i, 1); show(); };
+    });
+    $("fAdd").onclick = () => { F.push({name: "", kind: "text"}); show(); }; $("gAdd").onclick = () => { G.push({name: ""}); show(); };
+    const lost = SH.fields.map(x => x[0]).filter(n => !F.some(f => f.old === n)).map(n => [n, Object.values(SH.features).filter(x => x[n]).length]).concat(SH.find_fields.filter(n => !G.some(f => f.old === n)).map(n => [n, SH.find_used[n] || 0])).filter(x => x[1]);
+    if (lost.length) { $("fldWarn").innerHTML = '<div class="alert warn">' + lost.map(x => esc(x[0]) + ": " + x[1] + (x[1] === 1 ? " entry is" : " entries are")).join(", ") + " deleted.</div>"; $("mOk").textContent = "Delete and save"; }
+    $("mCancel").onclick = closeModal;
+    $("mOk").onclick = async () => { try { await api("/api/sheet/fields", {fields: F, finds: G}); closeModal(); toast("Fields saved"); } catch (e) { toast(e.message, true); } };
+  };
+  show();
+}
+/* ======================= finds and samples ======================= */
+let FND = {fields: [], rows: []}, fndT = 0;
+async function loadFinds() { try { FND = await api("/api/finds"); } catch (e) { return; } if (UI.dtab === "finds") renderFinds(); }
+function findsSoon() { if (UI.dtab !== "finds" || $("dFinds").contains(document.activeElement)) return; clearTimeout(fndT); fndT = setTimeout(loadFinds, 400); }
+function renderFinds() {
+  const q = $("search").value.trim().toLowerCase(), F = FND.fields;
+  $("noFinds").style.display = FND.rows.length ? "none" : "";
+  $("findHead").innerHTML = FND.rows.length ? "<tr>" + ["No.", "", "Feature", "Letter means"].concat(F, ["E", "N", "H", "Code", "File"]).map(h => "<th>" + esc(h) + "</th>").join("") + "</tr>" : "";
+  $("findRows").innerHTML = FND.rows.map((r, i) => {
+    const add = F.map(f => r.add[f] || ""), txt = [r.n, r.kind, r.f, r.mat, r.id, r.code, r.file].concat(add).join(" ").toLowerCase();
+    return q && !txt.includes(q) ? "" : '<tr data-i="' + i + '" title="' + esc(r.id) + '"><td><b>' + r.n + "</b></td><td>" + r.kind + "</td><td>" + r.f + "</td><td>" + esc(r.mat) + "</td>" +
+      add.map((v, k) => '<td class="ed" data-f="' + k + '">' + esc(v) + "</td>").join("") + '<td class="num">' + esc(r.e) + '</td><td class="num">' + esc(r.nn) + '</td><td class="num">' + esc(r.h) + "</td><td>" + esc(r.code.replace(/^-+$/, "")) + "</td><td>" + esc(r.file) + "</td></tr>";
+  }).join("");
+  drawerInfo();
+}
+$("findRows").addEventListener("click", e => { const tr = e.target.closest("tr"); if (!tr || e.target.closest(".ed")) return; const r = FND.rows[+tr.dataset.i]; if (r.row != null) selectRow(r.row, true); else { pick = {x: +r.e, y: +r.nn}; V.cx = +r.e; V.cy = +r.nn; if (V.s < 30) V.s = 60; saveView(); draw(); } });
+cellTable($("findRows"), async (td, v) => { const r = FND.rows[+td.parentElement.dataset.i], f = FND.fields[+td.dataset.f]; await api("/api/finds/save", {id: r.id, values: {[f]: v}}); r.add[f] = v; }, findsSoon);
+$("fdFields").onclick = fieldsDialog;
+$("fdTags").onclick = $("exTags").onclick = tagsDialog;
+document.querySelectorAll("[data-table]").forEach(b => b.onclick = async () => { try { toast("Saved: " + (await api("/api/table/save", {what: b.dataset.table})).path); } catch (e) { toast(e.message, true); } });
+/* ---- tags on paper ---- */
+async function tagsDialog() {
+  await loadFinds(); if (!FND.rows.length) { toast("No finds or samples yet", true); return; }
+  modal('<h3>Tags for finds and samples</h3><div class="row"><label class="f">Which<select id="tgKind"><option value="find">finds</option><option value="sample">samples</option></select></label>' +
+    '<label class="f">From no.<input type="number" id="tgA" min="0"></label><label class="f">to<input type="number" id="tgB" min="0"></label></div>' +
+    '<label class="f">On an A4 page<select id="tgSize"><option value="2x4">8 tags (105 × 74 mm)</option><option value="2x7">14 tags (105 × 42 mm)</option><option value="3x8">24 tags (70 × 37 mm)</option></select></label>' +
+    '<div class="hint" id="tgInfo"></div><div class="btns"><button class="btn" id="mCancel">Cancel</button><button class="btn primary" id="mOk">Print…</button></div>');
+  const kind = () => FND.rows.filter(r => r.kind === $("tgKind").value), pick_ = () => kind().filter(r => r.n >= +$("tgA").value && r.n <= +$("tgB").value);
+  const range = () => { const L = kind(); $("tgA").value = L.length ? L[0].n : 0; $("tgB").value = L.length ? L[L.length - 1].n : 0; info(); };
+  const info = () => { const n = pick_().length, [c, r] = $("tgSize").value.split("x"); $("tgInfo").textContent = n + (n === 1 ? " tag, " : " tags, ") + Math.ceil(n / (c * r)) + (n > c * r ? " pages" : " page") + ". Print at 100 % (actual size)."; $("mOk").disabled = !n; };
+  if (!kind().length) $("tgKind").value = "sample";
+  $("tgKind").onchange = range; $("tgA").oninput = $("tgB").oninput = $("tgSize").onchange = info; range();
+  $("mCancel").onclick = closeModal;
+  $("mOk").onclick = () => { const L = pick_(), z = $("tgSize").value; closeModal(); printOut(tagsHtml(L, z), "A4 portrait"); };
+}
+function tagsHtml(L, size) {
+  const [c, r] = size.split("x").map(Number), per = c * r, proj = S.settings.project ? projTitle(S.settings.project) : "", w = 210 / c, h = Math.floor(2970 / r) / 10, big = h > 60;
+  let out = "";
+  for (let p = 0; p < L.length; p += per) out += '<div class="tgp">' + L.slice(p, p + per).map((x, i) =>
+    '<div class="tag1" style="left:' + (i % c) * w + "mm;top:" + Math.floor(i / c) * h + "mm;width:" + w + "mm;height:" + h + "mm;font-size:" + (big ? 11 : 8) + 'pt"><div class="t1"><span>' + esc(proj) + "</span><span>" + esc(x.day) + '</span></div><div class="t2"><b>' + (x.kind === "find" ? "Find " : "Sample ") + x.n + "</b><b>Feature " + x.f + "</b></div>" +
+    "<div>" + [x.mat].concat(FND.fields.map(f => x.add[f] ? f + ": " + x.add[f] : "")).filter(Boolean).map(esc).join(" · ") + '</div><div class="t3">' + esc(x.id) + " · E " + esc(x.e) + " N " + esc(x.nn) + " H " + esc(x.h) + "</div></div>").join("") + "</div>";
+  return out;
+}
+/* ======================= on paper ======================= */
+function printOut(html, page) {
+  $("print").innerHTML = html; document.body.classList.add("paper");
+  $("printCss").textContent = "@page{size:" + page + ";margin:0}";
+  setTimeout(() => window.print(), 150);
+}
+addEventListener("afterprint", () => { $("print").innerHTML = $("printCss").textContent = ""; document.body.classList.remove("paper"); });
+let PRN = null;
+const PAPER = {A4: [297, 210], A3: [420, 297]};
+function prnSize() { const [a, b] = PAPER[PRN.paper], w = PRN.land ? a : b, h = PRN.land ? b : a; return {w, h, iw: w - 20, ih: h - 36}; }     // mm: page, picture (10 mm margins, title below)
+function printBar(on) {
+  $("mapbox").classList.toggle("printing", on);
+  if (!on) { PRN = null; $("measBox").classList.add("hidden"); draw(); return; }
+  freePlan(); if (M3.on) set3d(false); if (MEAS) measOn(false); if (EDIT) editOn(false); if (GRID) gridEnd();
+  PRN = Object.assign({paper: "A4", land: true, scale: 50, title: ""}, S.settings.print);
+  const box = $("measBox"), opt = (L, v) => L.map(([k, t]) => '<option value="' + k + '"' + (String(k) === String(v) ? " selected" : "") + ">" + t + "</option>").join("");
+  box.classList.remove("hidden");
+  box.innerHTML = '<div class="prn"><select id="prP">' + opt([["A4", "A4"], ["A3", "A3"]], PRN.paper) + '</select><select id="prL">' + opt([["1", "landscape"], ["", "portrait"]], PRN.land ? "1" : "") + '</select><select id="prS">' + opt([10, 20, 25, 50, 100, 200, 250, 500, 1000].map(x => [x, "1:" + x]), PRN.scale) +
+    '</select><input type="text" id="prT" placeholder="Title" maxlength="80" value="' + esc(PRN.title) + '"><button class="btn primary" id="prGo">Print…</button><button class="mini" id="prX">Close</button></div>';
+  const upd = () => { Object.assign(PRN, {paper: $("prP").value, land: !!$("prL").value, scale: +$("prS").value, title: $("prT").value}); saveSetting("print", Object.assign({}, PRN)); prnFit(); };
+  ["prP", "prL", "prS"].forEach(i => $(i).onchange = upd); $("prT").oninput = upd; $("prX").onclick = () => printBar(false); $("prGo").onclick = printPlan; prnFit();
+}
+function prnFit() { const z = prnSize(), m = PRN.scale / 1000, k = Math.min(W / (z.iw * m), H / (z.ih * m)) * .86; if (V.s > k || V.s < k / 4) V.s = k; draw(); }
+function drawPrint() {     // the page, always in the middle: move the plan under it
+  if (!PRN || PRN.busy) return;
+  const z = prnSize(), w = z.iw * PRN.scale / 1000 * V.s, h = z.ih * PRN.scale / 1000 * V.s, x = (W - w) / 2, y = (H - h) / 2;
+  ctx.save(); ctx.fillStyle = "rgba(20,24,30,.35)"; ctx.beginPath(); ctx.rect(0, 0, W, H); ctx.rect(x, y, w, h); ctx.fill("evenodd"); ctx.strokeStyle = colors().accent; ctx.lineWidth = 1.5; ctx.strokeRect(x, y, w, h); ctx.restore();
+}
+async function printPlan() {     // the plan drawn once more at the size of the paper, by the same code as on the screen
+  const z = prnSize(), k = 96 / 25.4, keep = {V: Object.assign({}, V), sel, pick, grid: UI.grid, HOV, HL}, th = document.documentElement.dataset.theme, m = PRN.scale / 1000;
+  const vb = [V.cx - z.iw * m / 2, V.cy - z.ih * m / 2, V.cx + z.iw * m / 2, V.cy + z.ih * m / 2];
+  PRN.busy = true; $("prGo").disabled = true; $("prGo").textContent = "…";
+  const frame = () => { DPR = PRN.paper === "A3" ? 2.5 : 3.1; W = z.iw * k; H = z.ih * k; cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR); V.s = k / m; render(); };
+  document.documentElement.dataset.theme = "light"; COL = null; colors().bg = "#fff"; sel = pick = HOV = null; HL = new Set(); UI.grid = false;
+  let url = "";
+  try {
+    frame();
+    if ((S.settings.map_on && CRS) || LAYERS.some(L => L.on && L.kind === "wms")) { await new Promise(r => setTimeout(r, 4500)); frame(); }     // map pictures come over the net
+    url = cv.toDataURL("image/jpeg", .93);
+  } catch (e) { toast("The map cannot be printed: its server does not allow it. Switch the map off and print again.", true); }
+  document.documentElement.dataset.theme = th; COL = null; sel = keep.sel; pick = keep.pick; HOV = keep.HOV; HL = keep.HL; UI.grid = keep.grid; Object.assign(V, keep.V); PRN.busy = false; $("prGo").disabled = false; $("prGo").textContent = "Print…"; resize();
+  if (url) printOut(planPage(url, z, vb, m), PRN.paper + (PRN.land ? " landscape" : " portrait"));
+}
+function planPage(url, z, vb, m) {     // everything around the picture, in millimetres of the paper
+  const st = [.1, .2, .5, 1, 2, 5, 10, 20, 50, 100, 200].find(s => s / m >= 38) || 500, X = x => 10 + (x - vb[0]) / m, Y = y => 10 + (vb[3] - y) / m, o = [], bot = 10 + z.ih, T = (x, y, s, t, a) => '<text x="' + x + '" y="' + y + '" font-size="' + s + '"' + (a || "") + ">" + esc(t) + "</text>";
+  const n = v => String(+v.toFixed(1));
+  for (let x = Math.ceil(vb[0] / st) * st; x <= vb[2]; x += st) {
+    if (X(x) > 14 && X(x) < 6 + z.iw) o.push(T(X(x) + .8, 13, 2.2, "E " + n(x)));
+    for (let y = Math.ceil(vb[1] / st) * st; y <= vb[3]; y += st) o.push('<path d="M' + (X(x) - 2) + " " + Y(y) + "h4M" + X(x) + " " + (Y(y) - 2) + 'v4"/>');
+  }
+  for (let y = Math.ceil(vb[1] / st) * st; y <= vb[3]; y += st) if (Y(y) > 18 && Y(y) < bot - 3) o.push(T(11, Y(y) - .8, 2.2, "N " + n(y)));
+  const bar = [.1, .2, .5, 1, 2, 5, 10, 20, 50, 100].filter(s => s / m <= 60).pop() || .1, bw = bar / m, bx = z.w - 28 - bw, s = S.settings, L = z.w - 10;
+  const north = '<g transform="translate(' + (L - 7) + "," + (bot + 11) + ')"><path d="M0 -6L2.6 5L0 3.2L-2.6 5Z" fill="#000" stroke="none"/>' + T(0, -6.6, 2.6, "N", ' text-anchor="middle"') + "</g>";
+  const scale = '<path d="M' + bx + " " + (bot + 9) + "h" + bw + "v1.6h-" + bw + 'z"/><path d="M' + bx + " " + (bot + 9) + "h" + bw / 2 + "v1.6h-" + bw / 2 + 'z" fill="#000"/>' + T(bx, bot + 7.8, 2.4, "0") + T(bx + bw, bot + 7.8, 2.4, bar + " m", ' text-anchor="middle"') + T(bx, bot + 14, 2.2, "1:" + PRN.scale + " · on paper " + n(bw) + " mm - print at 100 %");
+  const who = [s.project ? projTitle(s.project) : "", S.dataset ? S.dataset.name : "", s.crs ? s.crs + " " + s.crs_name : "local system"].filter(Boolean).join(" · ");
+  return '<svg class="planp" xmlns="http://www.w3.org/2000/svg" width="' + z.w + 'mm" height="' + z.h + 'mm" viewBox="0 0 ' + z.w + " " + z.h + '" font-family="Arial,Helvetica,sans-serif" fill="none" stroke="#000" stroke-width=".18"><image href="' + url + '" x="10" y="10" width="' + z.iw + '" height="' + z.ih + '" preserveAspectRatio="none"/>' +
+    '<g stroke="#555">' + o.filter(x => x[1] === "p").join("") + '</g><g fill="#333" stroke="#fff" stroke-width=".7" paint-order="stroke">' + o.filter(x => x[1] === "t").join("") + '</g><rect x="10" y="10" width="' + z.iw + '" height="' + z.ih + '" stroke-width=".35"/><g fill="#000" stroke="none">' +
+    T(10, bot + 6.5, 4.6, PRN.title || (s.project ? projTitle(s.project) : S.dataset ? S.dataset.name : ""), ' font-weight="bold"') + T(10, bot + 11, 2.7, who) + T(10, bot + 14.6, 2.7, "Printed " + new Date().toLocaleDateString("sv") + " with AS4Field " + S.version) + "</g>" + north + '<g>' + scale.replace(/<text/g, '<text fill="#000" stroke="none"') + "</g></svg>";
+}
+$("exPlan").onclick = () => printBar(true);
+/* ======================= end of the day ======================= */
+const mb = b => b > 1e9 ? (b / 1e9).toFixed(1) + " GB" : (b / 1e6).toFixed(1) + " MB";
+const DAY = [["transfer", "master file"], ["gpkg", "GeoPackage"], ["dxf", "DXF"], ["shp", "Shapefiles"], ["report", "report"], ["backup", "backup"]];
+let dayAsked = false;     // the place for the backup: the fields are opened once, until it is chosen
+function renderDay() {
+  const s = S.settings, d = s.day_do || {}, p = !!s.project;
+  document.querySelectorAll("[data-day]").forEach(x => { x.checked = !!d[x.dataset.day]; });
+  $("dayMaster").classList.toggle("hidden", !s.master); $("dayBkOn").classList.toggle("hidden", !p); $("dayBk").style.display = p && d.backup ? "" : "none";
+  $("dayNoProj").style.display = p ? "none" : ""; $("dayCols").classList.toggle("hidden", !(d.gpkg || d.shp) || !featureCols().some(L => L.length));
+  const where = p && d.backup && !s.backup_dir, t = DAY.filter(([k]) => d[k] && (k !== "transfer" || s.master) && (k !== "backup" || p)).map(x => x[1]).join(", ") + (where ? " (where to?)" : "");
+  if (where && !dayAsked) $("dayMore").open = dayAsked = true;
+  $("daySum").textContent = t ? t[0].toUpperCase() + t.slice(1) : "Choose what is done";
+  ["dayCheck", "dayGo"].forEach(i => $(i).disabled = !S.dataset);
+}
+document.querySelectorAll("[data-day]").forEach(x => x.onchange = () => { saveSetting("day_do", Object.assign({}, S.settings.day_do, {[x.dataset.day]: x.checked})); });
+function rowNear(id, i) {     // the row of a point listed a while ago: others may have been discarded or added since then
+  for (let k = 0, n = PLAN.rows.length; k < n; k++) for (const j of [i - k, i + k]) if (PLAN.rows[j] && PLAN.rows[j][0] === id) return j;
+  return -1;
+}
+async function dayCheck() {
+  let j; $("dayCheck").disabled = true; $("dayCheck").textContent = "Checking…";
+  try { j = await api("/api/day"); } catch (e) { toast(e.message, true); }
+  $("dayCheck").disabled = false; $("dayCheck").textContent = "Check the measurements"; if (!j) return;
+  for (const c of j.checks) c.rows = c.rows.map(i => [i, (PLAN.rows[i] || [""])[0]]);
+  const L = (c, all) => c.rows.slice(0, all ? 400 : 6).map(([i, id]) => '<button class="mini mono" data-r="' + i + '">' + esc(id) + "</button>").join("") + (!all && c.rows.length > 6 ? '<button class="mini" data-more="1">… all</button>' : "");
+  $("dayList").innerHTML = j.checks.length ? j.checks.map((c, k) => '<div class="alert warn" data-k="' + k + '"><b>' + c.rows.length + "</b> " + esc(c.what) + '<div class="ids">' + L(c) + "</div></div>").join("") : '<div class="alert info">✓ Nothing to look at was found in ' + j.n + " measurements.</div>";
+  $("dayList").onclick = e => {
+    const b = e.target.closest("button"); if (!b) return;
+    if (b.dataset.more) { const d = b.closest("[data-k]"); d.querySelector(".ids").innerHTML = L(j.checks[+d.dataset.k], true); return; }
+    const id = b.textContent, i = rowNear(id, +b.dataset.r); if (i < 0) { b.remove(); toast(id + " is not in the survey file any more"); } else selectRow(i, true);
+  };
+  const b = j.backup;
+  $("dayBkInfo").textContent = b ? b.n + " files, " + mb(b.size) + (b.left ? "; left out: " + b.left + (b.left === 1 ? " photo or video" : " photos and videos") + " in the folder, " + mb(b.lsize) : "") + (b.outside.length ? ". Not in the project folder, so not in the backup: " + b.outside.join(", ") : "") : "";
+}
+$("dayCheck").onclick = dayCheck;
+$("dayGo").onclick = async () => {
+  const b = $("dayGo"); b.disabled = true; b.textContent = "Working…"; $("dayRes").innerHTML = "";
+  if (saveT) { clearTimeout(saveT); const p = pending; pending = {}; await api("/api/settings", p).catch(() => {}); }
+  try { const j = await api("/api/day/end", {}); $("dayRes").innerHTML = j.res.length ? j.res.map(([ok, t]) => '<div class="alert ' + (ok ? "info" : "warn") + '">' + (ok ? "✓ " : "✗ ") + esc(t) + "</div>").join("") : '<div class="hint">Nothing was chosen.</div>'; } catch (e) { toast(e.message, true); }
+  b.disabled = false; b.textContent = "Finish the day";
+};
+async function projRestore() {
+  let j; try { j = await api("/api/browse", {kind: "zip", start: S.settings.backup_dir}); } catch (e) { toast(e.message, true); return; }
+  if (!j.path) return;
+  modal('<h3>Open a backup</h3><div class="path"><b>' + esc(baseName(j.path)) + '</b></div><div class="hint">It is unpacked into a new folder with this name and opened as a project of its own. The present project stays as it is.</div>' +
+    '<div class="row"><label class="f">Put the new folder into<input type="text" id="rsF"></label><button class="btn" id="rsB">Browse</button></div><div class="btns"><button class="btn" id="mCancel">Cancel</button><button class="btn primary" id="mOk">Open</button></div>');
+  $("rsF").value = S.settings.project ? folderOf(folderOf(S.settings.project)) : S.settings.out_dir;
+  $("rsB").onclick = async () => { try { const k = await api("/api/browse", {kind: "folder", start: $("rsF").value}); if (k.path) $("rsF").value = k.path; } catch (e) { toast(e.message, true); } };
+  $("mCancel").onclick = closeModal; $("mOk").onclick = () => projDo("restore", {path: j.path, folder: $("rsF").value});
+}
+/* ======================= staking out ======================= */
+const STKPICK = 2e6;     // STN.pick while a point to stake out is picked in the plan
+let stkBusy = false;
+function renderStake() {     // the points; before those of a grid a line for the grid
+  const L = S.settings.stake || [], G = S.settings.grids || {}; let last = ""; renderGroups();
+  $("stkList").innerHTML = L.map((f, i) => {
+    const g = f.grid !== last && G[f.grid]; last = f.grid;
+    return (g ? '<div class="gr" data-g="' + esc(f.grid) + '" title="Move, turn or change the grid"><b>Grid ' + esc(f.grid) + "</b><span>" + g.c + " × " + g.r + " · " + +g.dx.toFixed(3) + (g.dx === g.dy ? "" : " × " + +g.dy.toFixed(3)) + ' m</span><button class="mini" data-a="ed">Move, turn…</button><button class="mini" data-a="del" title="Remove the grid">✕</button></div>' : "") +
+      '<div data-i="' + i + '" class="' + (S.stake && S.stake.name === f.name ? "on" : "") + '" title="' + esc(fixTxt(f)) + '"><b>' + esc(f.name) + "</b><span>" + (f.note ? "✓ " + esc(f.note.replace(/^\S+ /, "")) : fixTxt(f)) + '</span><button class="mini" data-a="del" title="Remove from the list">✕</button></div>';
+  }).join("");
+}
+function setStake(L, grids) {
+  const left = new Set(L.map(p => p.grid)), G = Object.fromEntries(Object.entries(grids || S.settings.grids || {}).filter(([n]) => left.has(n)));     // a grid without points is gone
+  S.settings.stake = L; S.settings.grids = G; renderStake(); draw(); return api("/api/settings", {stake: L, grids: G}).catch(e => toast(e.message, true));
+}
+async function stakeAdd(p, aim) {     // {name, E, N, H}: into the list, and at once the target
+  const L = S.settings.stake || []; let n = p.name || "S1"; if (!p.name) { let k = 1; while (L.some(x => x.name === "S" + k)) k++; n = "S" + k; }
+  await setStake(L.filter(x => x.name !== n).concat([{name: n, E: p.E, N: p.N, H: hasZ(p.H) ? p.H : null, note: ""}]));
+  if (aim) stakeAim(n); else toast(n + " is in the list of points to stake out");
+}
+async function stakeAim(name) {
+  closePop();
+  try { S.stake = (await api("/api/stake/aim", {name})).s; } catch (e) { toast(e.message, true); return; }
+  if (S.stake) { freePlan(); V.cx = S.stake.E; V.cy = S.stake.N; saveView(); if (!S.running) toast("Start recording to measure (nothing is written while staking out)"); }
+  renderStake(); renderLast(); draw();
+}
+function stakeGot(s) {
+  S.stake = s; renderLast(); draw(); const d = s.dl;
+  sound(d <= (S.settings.check_tol || 10) / 1000 ? [[1500, .1], [1500, .1], [1500, .1]] : [[d < .05 ? 1050 : d < .25 ? 700 : 420, .18]]);
+}
+async function stakeMeasure() {
+  if (stkBusy || !S.stake) return; stkBusy = true; renderLast();
+  try { const s = (await api("/api/stake/measure", {})).s; if (s.wait) pickBar("Release the measurement on the instrument"); else stakeGot(s); } catch (e) { toast(e.message, true); sound(SND.err); }
+  stkBusy = false; renderLast();
+}
+function stakeHtml(s) {
+  const cm = v => Math.abs(v) >= 1 ? Math.abs(v).toFixed(2) + " m" : (Math.abs(v) * 100).toFixed(1) + " cm", go = (v, a, b) => Math.abs(v) < .0005 ? "✓" : (v > 0 ? a : b) + " <b>" + cm(v) + "</b>";
+  return '<div class="last-h">Staking out <span class="muted">nothing is recorded</span></div><div class="last-b"><div class="pid">' + esc(s.name) + "</div>" +
+    '<div class="hint">Turn the instrument to Hz <b class="mono">' + gon(s.hz) + '</b> gon, distance <b class="mono">' + s.hd.toFixed(2) + " m</b></div>" +
+    (s.m ? '<div class="stk"><div>' + go(s.right, "← left", "→ right") + "</div><div>" + go(s.back, "↓ towards the instrument", "↑ away from it") + "</div><div>" + (s.up == null ? '<span class="muted">no height</span>' : go(s.up, "⤒ up", "⤓ down")) + '</div></div><div class="hint">Where the prism has to go, seen from the instrument. Off by ' + cm(s.dl) + ".</div>" : "") +
+    '<div class="btns">' + (S.remote ? '<button class="btn primary" id="skM"' + (stkBusy ? " disabled" : "") + ">" + (stkBusy ? "Measuring…" : "Measure") + "</button>" : "") + '<button class="btn" id="skD"' + (s.m ? "" : " disabled") + ' title="The point is marked in the field: note it and go to the next">Marked</button><button class="btn" id="skX">End</button></div></div>';
+}
+function bindStake() {
+  if ($("skM")) $("skM").onclick = stakeMeasure;
+  $("skX").onclick = () => { pickBar(""); stakeAim(""); };
+  $("skD").onclick = async () => { try { const j = await api("/api/stake/done", {}); S.settings.stake = j.stake; toast(S.stake.name + " marked"); pickBar(""); stakeAim(j.next); } catch (e) { toast(e.message, true); } };
+}
+$("stkList").onclick = e => {
+  const d = e.target.closest("[data-i],[data-g]"), del = e.target.closest('[data-a="del"]'); if (!d) return;
+  if (d.dataset.g) { if (del) gridRemove(d.dataset.g); else gridTool(d.dataset.g); return; }
+  const L = S.settings.stake, f = L[+d.dataset.i]; if (del) setStake(L.filter(x => x !== f)); else stakeAim(f.name);
+};
+$("stkPick").onclick = () => stPick(STN.pick === STKPICK ? -1 : STKPICK);
+$("stkMore").onclick = e => openMenu(e.currentTarget, [["Empty the list…", stakeEmpty, {a: "empty", danger: true, off: !(S.settings.stake || []).length}]]);
+function stakeEmpty() {
+  const L = S.settings.stake || []; modal("<h3>Empty the list?</h3><div class=\"hint\">" + L.length + ' points to stake out. What was marked stays in the station log.</div><div class="btns"><button class="btn" id="mCancel">Cancel</button><button class="btn primary" id="mOk">Empty</button></div>');
+  $("mCancel").onclick = closeModal; $("mOk").onclick = () => { closeModal(); setStake([]); if (S.stake) stakeAim(""); };
+}
+/* ---- a grid: moved, and turned around a point of choice; its points are points to stake out ---- */
+let GRID = null;     // while it is placed: {g: {E, N, H (corner), c, dx, r, dy, a, pE, pN (rotation point)}, name, old: its name before, drag, snap}
+const stakeCol = () => document.documentElement.dataset.theme === "dark" ? "#c79bff" : "#7a3fc4";
+function gridNodes(g) {     // [E, N, column, row]; a: direction of the columns in gon, 0 = north
+  const w = g.a * Math.PI / 200, c = Math.cos(w), s = Math.sin(w), P = [];
+  for (let j = 0; j < g.r; j++) for (let i = 0; i < g.c; i++) P.push([g.E + i * g.dx * c + j * g.dy * s, g.N - i * g.dx * s + j * g.dy * c, i + 1, j + 1]);
+  return P;
+}
+const gridFrame = (g, P) => [P[0], P[g.c - 1], P[P.length - 1], P[P.length - g.c]];
+function gridTool(name) {
+  if (M3.on) set3d(false); if (MEAS) measOn(false); if (PRN) printBar(false); if (EDIT) editOn(false); if (STN.pick >= 0) stPick(-1); closePop(); freePlan();
+  const G = S.settings.grids || {}, d = UI.grid0 || {c: 4, dx: 5, r: 4, dy: 5}; let g = G[name];
+  if (g) g = Object.assign({}, g);
+  else {
+    name = [..."GHIJKLMNOPQRSTUVWXYZABCDEF"].find(x => !G[x]) || "G";
+    g = {E: pick ? pick.x : V.cx - (d.c - 1) * d.dx / 2, N: pick ? pick.y : V.cy - (d.r - 1) * d.dy / 2, H: null, c: d.c, dx: d.dx, r: d.r, dy: d.dy, a: 0}; g.pE = g.E; g.pN = g.N;
+  }
+  GRID = {g, name, old: G[name] ? name : "", drag: null, snap: null}; pick = null; cv.classList.add("measuring"); $("mapbox").classList.add("placing");
+  const F = gridNodes(g), xs = F.map(p => sx(p[0])), ys = F.map(p => sy(p[1])), x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  if (x0 < 0 || y0 < 0 || x1 > W || y1 > H || x1 - x0 + y1 - y0 < 100) { const e = F.map(p => p[0]), n = F.map(p => p[1]), k = Math.max(g.dx, g.dy); fit([Math.min(...e) - k, Math.min(...n) - k, Math.max(...e) + k, Math.max(...n) + k]); }
+  gridBar(); draw();
+}
+function gridEnd() { GRID = null; toolBar(""); $("mapbox").classList.remove("placing"); cv.classList.remove("measuring"); cv.style.cursor = ""; draw(); }
+function gridBar() {
+  const f = (k, t, w, after) => "<label>" + t + '<input class="mono" data-g="' + k + '" style="width:' + w + 'px"' + (k === "name" ? ' maxlength="10"' : ' inputmode="decimal"') + ">" + (after || "") + "</label>";
+  toolBar('<span class="gh">Drag the grid to move it, <b>●</b> to turn it around <b>⊕</b>. Click a point to put <b>⊕</b> there.</span><span class="gf">' + f("name", "Name", 44) + f("c", "Columns", 38) + f("dx", "every", 50, "m") + f("r", "Rows", 38) + f("dy", "every", 50, "m") + f("a", "Direction", 64, "gon") + f("E", "Corner E", 98) + f("N", "N", 98) + f("H", "H", 58) + "</span>",
+    [GRID.old && ["Remove…", () => gridRemove(GRID.old), {a: "del"}], ["Cancel", gridEnd, {a: "x", title: "Esc"}], ["Done", () => gridDone(), {a: "ok", primary: true}]]);
+  $("measBox").querySelector(".gf").oninput = e => gridTyped(e.target); gridFill();
+}
+function gridFill() {     // the fields, except the one somebody types in
+  const g = GRID.g, v = {name: GRID.name, c: g.c, r: g.r, dx: +g.dx.toFixed(4), dy: +g.dy.toFixed(4), a: +(((g.a % 400) + 400) % 400).toFixed(4), E: fmt(g.E), N: fmt(g.N), H: g.H == null ? "" : fmt(g.H)};
+  $("measBox").querySelectorAll("[data-g]").forEach(i => { if (i !== document.activeElement) i.value = v[i.dataset.g]; });
+}
+function gridTyped(inp) {
+  const g = GRID.g, k = inp.dataset.g, v = stNum(inp.value); let ok = true;
+  if (k === "name") { GRID.name = inp.value.trim(); ok = /^[^\s,;]{1,10}$/.test(GRID.name) && (GRID.name === GRID.old || !(S.settings.grids || {})[GRID.name]); }
+  else if (k === "H") { ok = !Number.isNaN(v); if (ok) g.H = v; }
+  else if (v == null || Number.isNaN(v)) ok = false;
+  else if (k === "a") gridTurn(v);
+  else if (k === "E") gridShift(v - g.E, 0); else if (k === "N") gridShift(0, v - g.N);
+  else if (k === "c" || k === "r") { ok = v >= 1 && v % 1 === 0 && v * (k === "c" ? g.r : g.c) <= 600; if (ok) g[k] = v; }
+  else { ok = v > 0; if (ok) g[k] = v; }
+  inp.classList.toggle("no", !ok); $("measBox").querySelector('[data-a="ok"]').disabled = !!$("measBox").querySelector(".no"); draw();
+}
+function gridShift(dE, dN) {     // a rotation point that lies on the grid goes along
+  const g = GRID.g, on = gridNodes(g).some(p => Math.hypot(p[0] - g.pE, p[1] - g.pN) < .002);
+  g.E += dE; g.N += dN; if (on) { g.pE += dE; g.pN += dN; }
+}
+function gridTurn(a) {
+  const g = GRID.g, w = (a - g.a) * Math.PI / 200, c = Math.cos(w), s = Math.sin(w), x = g.E - g.pE, y = g.N - g.pN;
+  g.E = g.pE + x * c + y * s; g.N = g.pN - x * s + y * c; g.a = a;
+}
+const gridHandle = () => { const g = GRID.g, w = g.a * Math.PI / 200; return [sx(g.pE) + 96 * Math.sin(w), sy(g.pN) - 96 * Math.cos(w)]; };
+function gridHit(px, py, r) {     // turn, move or nothing
+  const h = gridHandle(); if (Math.hypot(h[0] - px, h[1] - py) < r) return "turn";
+  const P = gridNodes(GRID.g); if (P.some(p => Math.hypot(sx(p[0]) - px, sy(p[1]) - py) < r)) return "move";
+  return inPoly(px, py, gridFrame(GRID.g, P).map(p => [sx(p[0]), sy(p[1])])) ? "move" : "";
+}
+function gridDown(px, py, r) {
+  const m = gridHit(px, py, r), g = GRID.g; if (!m) return false;
+  let ref = null, bd = Infinity; for (const p of gridNodes(g)) { const d = Math.hypot(sx(p[0]) - px, sy(p[1]) - py); if (d < bd) { bd = d; ref = p; } }     // the node nearest to the mouse snaps
+  GRID.drag = {m, px, py, on: false, x: wx(px), y: wy(py), E: g.E, N: g.N, ref, off: g.a - gridAngle(px, py)}; return true;
+}
+const gridAngle = (px, py) => Math.atan2(wx(px) - GRID.g.pE, wy(py) - GRID.g.pN) * 200 / Math.PI;
+function gridMove(px, py, alt) {
+  const d = GRID.drag, g = GRID.g; if (!d.on && Math.hypot(px - d.px, py - d.py) < 5) return; d.on = true; GRID.snap = null;
+  const near = (x, y) => { const q = alt ? null : editSnap(x, y, -1, 12); return q && q.snap === "point" ? q : null; };
+  if (d.m === "turn") {
+    const q = near(px, py); if (q && Math.hypot(q.x - g.pE, q.y - g.pN) > .01) { GRID.snap = q; gridTurn(Math.atan2(q.x - g.pE, q.y - g.pN) * 200 / Math.PI); } else { const a = gridAngle(px, py) + d.off; gridTurn(alt ? a : Math.round(a)); }
+  } else {
+    let e = wx(px) - d.x, n = wy(py) - d.y; const q = near(sx(d.ref[0] + e), sy(d.ref[1] + n)); if (q) { GRID.snap = q; e = q.x - d.ref[0]; n = q.y - d.ref[1]; }
+    gridShift(d.E + e - g.E, d.N + n - g.N);
+  }
+  gridFill(); draw();
+}
+function gridClick(px, py) {     // the rotation point: a point of the plan or of the grid, else where the click was
+  const g = GRID.g, q = editSnap(px, py, -1, PICK_R), n = gridNodes(g).find(p => Math.hypot(sx(p[0]) - px, sy(p[1]) - py) < PICK_R);
+  const t = n || (q && q.snap === "point" ? [q.x, q.y] : [wx(px), wy(py)]); g.pE = t[0]; g.pN = t[1]; draw();
+}
+async function gridDone(sure) {
+  const q = GRID, g = q.g, n = q.name, L = S.settings.stake || [], G = Object.assign({}, S.settings.grids), at = L.findIndex(p => p.grid && p.grid === q.old);
+  const was = new Map(L.filter(p => p.grid && p.grid === q.old).map(p => [p.name.slice(q.old.length), p]));
+  const pts = gridNodes(g).map(([E, N, i, j]) => { const o = was.get(i + "-" + j), p = {name: n + i + "-" + j, E: +E.toFixed(4), N: +N.toFixed(4), H: g.H, note: "", grid: n}; if (o && o.note && Math.hypot(o.E - p.E, o.N - p.N) < .0015) p.note = o.note; return p; });
+  const lost = [...was.values()].filter(p => p.note).length - pts.filter(p => p.note).length;
+  if (lost && !sure) {
+    modal("<h3>Move points that are marked?</h3><div class=\"hint\">" + lost + (lost === 1 ? " point of this grid is" : " points of this grid are") + " marked in the field already. " + (lost === 1 ? "It gets" : "They get") + ' a new place and count as not marked. What was marked stays in the station log.</div><div class="btns"><button class="btn" id="mCancel">Cancel</button><button class="btn primary" id="mOk">Go on</button></div>');
+    $("mCancel").onclick = closeModal; $("mOk").onclick = () => { closeModal(); gridDone(true); }; return;
+  }
+  const nm = new Set(pts.map(p => p.name)), M = L.filter(p => !(p.grid && p.grid === q.old) && !nm.has(p.name)); M.splice(at < 0 ? M.length : at, 0, ...pts);
+  delete G[q.old]; G[n] = g; UI.grid0 = {c: g.c, dx: g.dx, r: g.r, dy: g.dy}; saveView(); gridEnd(); await setStake(M, G);
+  if (S.stake) stakeAim(M.some(p => p.name === S.stake.name) ? S.stake.name : "");
+}
+function gridRemove(n) {
+  const L = S.settings.stake || [], k = L.filter(p => p.grid === n).length;
+  modal("<h3>Remove the grid " + esc(n) + '?</h3><div class="hint">' + k + ' points to stake out. What was marked stays in the station log.</div><div class="btns"><button class="btn" id="mCancel">Cancel</button><button class="btn primary" id="mOk">Remove</button></div>');
+  $("mCancel").onclick = closeModal;
+  $("mOk").onclick = async () => { const G = Object.assign({}, S.settings.grids); delete G[n]; closeModal(); closePop(); if (GRID) gridEnd(); await setStake(L.filter(p => p.grid !== n), G); if (S.stake && !S.settings.stake.some(p => p.name === S.stake.name)) stakeAim(""); };
+}
+$("stkGrid").onclick = () => GRID ? gridEnd() : gridTool();
+function showStakePop(f, px, py) {
+  const pop = placePop("<h4>" + esc(f.name) + '</h4><div class="chips"><span class="chip">To stake out</span>' + (f.grid ? '<span class="chip">Grid <b>' + esc(f.grid) + "</b></span>" : "") + "</div>" + kvHtml([["X / E", fmt(f.E)], ["Y / N", fmt(f.N)], ["Z / H", f.H == null ? "–" : fmt(f.H)]]) + (f.note ? '<div class="hint">✓ ' + esc(f.note) + "</div>" : "") +
+    '<div class="btns"><button class="btn" data-a="aim">Stake out</button>' + (f.grid ? '<button class="btn" data-a="grid">Move, turn…</button>' : "") + DOTS + "</div>", px, py);
+  popDo(pop, {aim: () => stakeAim(f.name), grid: () => gridTool(f.grid), more: b => openMenu(b, [["Copy coordinates", () => copy(fixTxt(f))], ["Remove the point", () => { closePop(); setStake(S.settings.stake.filter(p => p.name !== f.name)); }, {a: "del", danger: true}], f.grid && ["Remove the grid…", () => gridRemove(f.grid), {a: "delg", danger: true}]])});
+}
+function drawStake() {
+  const L = (S && S.settings.stake) || [], G = (S && S.settings.grids) || {}; if ((!L.length && !GRID) || M3.on) return;
+  const col = stakeCol(), old = GRID && GRID.old, lines = (g, P) => { ctx.beginPath(); for (let i = 0; i < g.c; i++) { const a = P[i], b = P[P.length - g.c + i]; ctx.moveTo(sx(a[0]), sy(a[1])); ctx.lineTo(sx(b[0]), sy(b[1])); } for (let j = 0; j < g.r; j++) { const a = P[j * g.c], b = P[j * g.c + g.c - 1]; ctx.moveTo(sx(a[0]), sy(a[1])); ctx.lineTo(sx(b[0]), sy(b[1])); } ctx.stroke(); };
+  ctx.save(); ctx.strokeStyle = col; ctx.lineWidth = 1; ctx.globalAlpha = .35;
+  for (const n in G) if (n !== old) lines(G[n], gridNodes(G[n]));
+  ctx.globalAlpha = 1; ctx.lineWidth = 1.8;
+  const cross = (x, y, done) => { ctx.beginPath(); ctx.moveTo(x - 7, y); ctx.lineTo(x + 7, y); ctx.moveTo(x, y - 7); ctx.lineTo(x, y + 7); if (done) ctx.arc(x, y, 5, 0, 7); ctx.stroke(); };
+  for (const f of L) {
+    const x = sx(f.E), y = sy(f.N); if ((f.grid && f.grid === old) || x < -60 || y < -20 || x > W + 20 || y > H + 20) continue;
+    const aim = S.stake && S.stake.name === f.name; cross(x, y, f.note); if (aim || V.s > 6 || L.length < 40) label(f.name, x + 10, y - 8, col, 11, 0, "left", false, aim);
+  }
+  const s = S.stake;
+  if (s) { const x = sx(s.E), y = sy(s.N); ctx.lineWidth = 2.4; ctx.beginPath(); ctx.arc(x, y, 14, 0, 7); ctx.stroke(); if (s.m) { const a = sx(s.m[0]), b = sy(s.m[1]); ctx.setLineDash([5, 4]); ctx.beginPath(); ctx.moveTo(a, b); ctx.lineTo(x, y); ctx.stroke(); ctx.setLineDash([]); ctx.beginPath(); ctx.arc(a, b, 4, 0, 7); ctx.fillStyle = col; ctx.fill(); } }
+  if (GRID) {
+    const g = GRID.g, N = gridNodes(g), F = gridFrame(g, N), h = gridHandle(), X = sx(g.pE), Y = sy(g.pN), hl = colors().hl;
+    ctx.fillStyle = col; ctx.globalAlpha = .1; ctx.beginPath(); F.forEach((p, i) => i ? ctx.lineTo(sx(p[0]), sy(p[1])) : ctx.moveTo(sx(p[0]), sy(p[1]))); ctx.fill(); ctx.globalAlpha = .8; ctx.lineWidth = 1.4; lines(g, N); ctx.globalAlpha = 1; ctx.lineWidth = 2;
+    for (const p of N) cross(sx(p[0]), sy(p[1])); label(GRID.name + "1-1", sx(N[0][0]) + 10, sy(N[0][1]) + 12, col, 12, 0, "left", false, true);
+    ctx.strokeStyle = ctx.fillStyle = hl; ctx.lineWidth = 2.4; ctx.beginPath(); ctx.moveTo(X, Y); ctx.lineTo(h[0], h[1]); ctx.stroke();
+    ctx.beginPath(); ctx.arc(h[0], h[1], 9, 0, 7); ctx.fill(); ctx.fillStyle = colors().bg; ctx.beginPath(); ctx.arc(X, Y, 10, 0, 7); ctx.fill(); ctx.stroke(); ctx.beginPath(); ctx.moveTo(X - 10, Y); ctx.lineTo(X + 10, Y); ctx.moveTo(X, Y - 10); ctx.lineTo(X, Y + 10); ctx.stroke();
+    if (GRID.snap) { const q = GRID.snap; ctx.strokeRect(sx(q.x) - 9, sy(q.y) - 9, 18, 18); if (q.lab) label(q.lab, sx(q.x) + 14, sy(q.y), hl, 12, 0, "left", false, true); }
+  }
+  ctx.restore();
+}
 /* ======================= the database ======================= */
 let DBST = null;
 const DBF = {path: "dbPath", base_id: "dbBase", table_id: "dbTableId", view_id: "dbView", host: "dbHost", port: "dbPort", dbname: "dbName", user: "dbUser", gs_url: "dbGs"};
 async function loadDb(rebuild) {
-  try { DBST = await api("/api/db"); DBD = await api("/api/db/data"); } catch (e) { return; }
-  renderDb(); renderDbColors(); renderLayerNames(); DBSEL = -1; renderDbTable();
+  try { DBST = await api("/api/db"); DBD = await api("/api/db/data"); SH = await api("/api/sheet"); } catch (e) { return; }
+  renderDb(); renderDbColors(); renderLayerNames(); renderDTabs(); renderDbTable(); drawerInfo(); renderDay(); renderGroups(); if (!$("dbMore").contains(document.activeElement)) $("dbMore").open = !DBST.loaded;
   if (rebuild && PLAN.items.length) { buildLayers(); draw(); }
 }
 function renderDb() {
@@ -12547,10 +15171,9 @@ function renderDb() {
   const tv = p === "file" ? c.sheet : c.table, ts = $("dbTable");
   if (tv && ![...ts.options].some(o => o.value === tv)) ts.insertAdjacentHTML("beforeend", '<option value="' + esc(tv) + '">' + esc(tv) + "</option>");
   ts.value = tv || "";
-  const L = DBST.loaded, ks = $("dbKey");
+  const L = DBST.loaded, ks = $("dbKey"); $("dbClear").classList.toggle("hidden", !L && !DBST.error);
   $("dbKeyList").innerHTML = L ? L.headers.slice().sort(natCmp).map(h => '<option value="' + esc(h) + '">').join("") : "";
   if (document.activeElement !== ks) ks.value = L ? L.key : "";
-  $("dbBadge").textContent = L ? L.matched + " / " + L.keys : "";
   $("dbInfo").innerHTML = DBST.error ? '<span style="color:var(--err)">' + esc(DBST.error) + "</span>" :
     L ? esc(L.info) + " · " + L.n + " rows, " + L.keys + " feature numbers in <b>" + esc(L.key) + "</b>" + (PLAN.rows.length ? ", " + L.matched + " of them in this survey" : "") + (L.dupes ? " · " + L.dupes + " rows with a number already used (only the first counts)" : "") + "." : "Not loaded.";
 }
@@ -12593,13 +15216,16 @@ function connect() {
   es.addEventListener("error", () => $("lost").classList.add("on"));
   es.addEventListener("state", e => { S = JSON.parse(e.data); applyState(); });
   es.addEventListener("dataset", e => { S = JSON.parse(e.data); applyState(); });
-  es.addEventListener("status", e => { const d = JSON.parse(e.data); S.state = d.state; S.state_msg = d.msg; renderStatus(); renderLast(); });
+  es.addEventListener("status", e => { const d = JSON.parse(e.data); if (S.state !== d.state && (d.state === "error" || d.state === "reconnecting")) sound(SND.err); S.state = d.state; S.state_msg = d.msg; renderStatus(); renderLast(); });
   es.addEventListener("plan", () => loadPlan());
+  es.addEventListener("stmeas", e => { const m = JSON.parse(e.data); if (m.error) toast(m.error, true); else if (m.stake) { pickBar(""); stakeGot(m.stake); } else if (m.check) { stWaitEnd(); checkDone(m.check); } else if (STN.wait) stTake(STN.wait, m); });
   es.addEventListener("nextpt", e => { S.settings.next_pt = JSON.parse(e.data); renderLiveCode(); });
+  es.addEventListener("target", e => { const d = JSON.parse(e.data); S.target = d; if (pending.target_h == null) S.settings.target_h = d.h; renderTarget(); if (d.old != null) toast("Reflector height " + fmt(d.h) + " taken from the instrument (before: " + fmt(d.old) + ")"); });
+  es.addEventListener("reload", () => { clearTimeout(viewT); clearTimeout(saveT); location.reload(); });     // another project
   es.addEventListener("db", () => loadDb(true));
   es.addEventListener("colors", e => { const d = JSON.parse(e.data); S.settings.layer_colors = S.settings.layer_colors || {}; S.settings.layer_colors[d.path] = d.colors; renderLayerPanel(); draw(); });
   es.addEventListener("measurement", async e => {
-    const d = JSON.parse(e.data); lastAt = Date.now(); lastOpen = true;
+    const d = JSON.parse(e.data); lastAt = Date.now(); sound((d.m.notes || []).some(isWarn) ? SND.warn : SND.ok); if (!lastSet) lastOpen = innerHeight >= 700;
     await loadPlan();
     if (S.dataset) { S.dataset.n = PLAN.rows.length; renderStatus(); }
     const p = lastPoint();
@@ -12610,57 +15236,75 @@ function connect() {
   es.addEventListener("raw", e => { const d = JSON.parse(e.data); S.raw.unshift(d); const ul = $("raw"); if (ul.querySelector(".nothing")) ul.innerHTML = ""; ul.insertAdjacentHTML("afterbegin", rawHtml(d)); });
   es.addEventListener("layers", e => { LAYERS = JSON.parse(e.data); prepareLayers(); });
   es.addEventListener("finder", e => finderEvent(JSON.parse(e.data)));
-  es.addEventListener("alert", e => { const d = JSON.parse(e.data); if (d.kind === "angles" || d.kind === "zero" || d.kind === "station") anglesAlert(d); });
+  es.addEventListener("alert", e => { const d = JSON.parse(e.data); sound(SND.err); if (d.kind === "angles" || d.kind === "zero" || d.kind === "station") anglesAlert(d); });
 }
 let firstState = true, lastLayerKey = null;
 function applyState() {
   if (firstState) {
     Object.assign(UI, S.settings.ui || {});
     if (S.settings.view && S.settings.view.s) V = Object.assign(V, S.settings.view); else fitWhenLoaded = true;
-    $("dbZoom").checked = !!UI.dbzoom;
-    setTab(UI.tab); setDTab(UI.dtab); renderTools(); firstState = false;
+    if ((S.settings.ui || {}).drawer === undefined && innerHeight < 760) UI.drawer = false;
+    setTab(UI.tab); setDTab(UI.dtab); renderTools(); firstState = false; document.body.classList.remove("wait");
     if (UI.m3) setTimeout(() => set3d(true), 900);
     loadDb(true);
   }
   $("crsInput").value = (S.settings.crs || "").replace("EPSG:", "");
-  setForm(); renderMapSrc(); renderStatus(); renderLog(); renderCrs(); renderSymZoom(); renderLayerNames(); renderDbColors(); renderLiveCode(); if (UI.tab === "station") renderStation();
+  setForm(); renderMapSrc(); renderStatus(); renderLog(); renderCrs(); renderSymZoom(); renderLayerNames(); renderDbColors(); renderLast(); if (UI.tab === "station") renderStation();
   LAYERS = S.layers; prepareLayers();
   const lk = JSON.stringify(S.style && [S.style.layers, S.style.mode, S.style.source]);
   if (lk !== lastLayerKey) { lastLayerKey = lk; if (PLAN.items.length) { buildLayers(); draw(); } }
-  if (!S.dataset || S.dataset.v !== PLAN.v || S.dataset.path !== PLAN.path) { PLAN.path = S.dataset && S.dataset.path; loadPlan(); }
+  const path = S.dataset ? S.dataset.path : null;
+  if (path !== (PLAN.path || null)) { sel = pick = null; closePop(); }     // another file, or none
+  if (!path || S.dataset.v !== PLAN.v || path !== PLAN.path) { PLAN.path = path; loadPlan(); }
 }
 
 /* ======================= misc buttons ======================= */
-document.querySelectorAll("[data-export]").forEach(b => b.addEventListener("click", async () => {
-  try { const j = await api("/api/export", {fmt: b.dataset.export}); if (!j.cancelled) toast("Saved: " + j.path); } catch (e) { toast(e.message, true); }
+async function exportAs(fmt, cols) { try { const j = await api("/api/export", Object.assign({fmt}, cols == null ? {} : {cols})); if (!j.cancelled) toast("Saved: " + j.path); } catch (e) { toast(e.message, true); } }
+// the columns that can go along: [of the feature sheet, of the database], without empty ones and those hidden in the table Features
+function featureCols() {
+  const hid = (UI.dbcols || {}).hidden || [], used = DBD.headers.filter((h, i) => h !== DBD.key && !hid.includes(h) && Object.values(DBD.rows).some(r => r[i])), db = DBST && DBST.loaded ? DBST.loaded.headers : [];
+  return [used.filter(h => !db.includes(h)), used.filter(h => db.includes(h))];
+}
+document.querySelectorAll("[data-export]").forEach(b => b.addEventListener("click", () => {
+  const fmt = b.dataset.export, [a, d] = featureCols(); if (!["gpkg", "shp", "geojson"].includes(fmt) || !a.length && !d.length) { exportAs(fmt); return; }
+  const list = (L, t) => L.length ? "<div><b>" + t + ":</b> " + esc(L.slice(0, 12).join(", ")) + (L.length > 12 ? " … (" + L.length + ")" : "") + "</div>" : "", y = S.settings.export_cols;
+  modal("<h3>" + b.querySelector("b").textContent + ': take the columns of the features along?</h3><div class="hint">' + list(a, "Feature sheet") + list(d, "Database") + '</div><div class="hint">Every polygon, line and point gets those of its feature. Columns hidden in the table Features stay out.</div><div class="btns"><button class="btn" id="mCancel">Cancel</button><button class="btn' + (y ? "" : " primary") + '" id="mNo">Without</button><button class="btn' + (y ? " primary" : "") + '" id="mOk">With the columns</button></div>');
+  const go = cols => { closeModal(); S.settings.export_cols = cols; exportAs(fmt, cols); }; $("mCancel").onclick = closeModal; $("mNo").onclick = () => go(false); $("mOk").onclick = () => go(true); $(y ? "mOk" : "mNo").focus();
 }));
-$("openFolder").onclick = () => api("/api/open", {}).catch(e => toast(e.message, true));
+function openFolder(what) { api("/api/open", {what}).catch(e => toast(e.message, true)); }
+$("openFolder").onclick = () => openFolder();
 $("quitBtn").onclick = async () => { try { S = await api("/api/state"); applyState(); } catch (e) {} if (!offerTransfer(quitAsk)) quitAsk(); };
 function quitAsk() {
   modal("<h3>Quit AS4Field?</h3><div class=\"hint\">" + (S && S.running ? "Recording stops. Everything received so far is saved." : "Everything is saved.") + '</div><div class="btns"><button class="btn" id="mCancel">Cancel</button><button class="btn primary" id="mOk">Quit</button></div>');
   $("mCancel").onclick = closeModal;
   $("mOk").onclick = async () => { try { await api("/api/quit", {}); } catch (e) {} closeModal(); $("bye").classList.add("on"); };
 }
-const KEYS = [["+  /  −", "zoom in / out"], ["F", "whole survey"], ["A", "survey and all data"], ["L", "layers"], ["M", "measure distances and areas"],
-  ["3", "3D view on / off (Esc while flying: back to orbit)"], ["T", "table on / off"], ["P", "panel on / off"], ["E", "edit: move points (drag), add vertices by hand, correct lines and polygons"], ["Alt while dragging", "edit: no snapping"], ["H", "clear the highlight"], ["I", "information on hover on / off"], ["Ctrl + Z", "undo the last correction"],
-  ["Enter / Backspace", "while measuring: end / remove the last point"],
-  ["W A S D", "3D: fly forward, left, back, right"], ["Q / E", "3D: fly up / down"], ["Shift", "3D: fly faster"],
-  ["Wheel", "3D flying: speed (no zoom)"], ["Wheel pressed + drag", "3D flying: look around"], ["Esc", "close, cancel"], ["?", "this list"]];
+const KEYS = [["A", "Survey and all data"], ["L", "Layers"], ["P", "Panel on / off"], ["H", "Clear the selection of layers"], ["I", "Information on hover on / off"], ["Alt", "Edit: while dragging, no snapping"],
+  ["Enter / Backspace", "Ruler, limit: finish / undo a point"], ["your key", "Measure (Survey tab, While measuring)"], ["W A S D  Q E", "3D: fly (Shift: faster, wheel: speed)"], ["Esc", "Close, cancel"]];
 function showKeys() {
-  modal("<h3>Keyboard shortcuts</h3><div class=\"keys\">" + KEYS.map(k => "<kbd>" + esc(k[0]) + "</kbd><span>" + esc(k[1]) + "</span>").join("") + "</div>" +
-    '<div class="hint">With the mouse: hover a line, polygon or point to see its attributes; click it for more. Drag moves the plan, the wheel zooms.</div>' +
-    '<div class="btns"><button class="btn primary" id="mOk">OK</button></div>');
+  const row = (k, t, i) => "<div><i>" + (i || "") + "</i><span>" + esc(t) + "</span><kbd>" + esc(k) + "</kbd></div>";
+  modal('<h3>Help</h3><div class="hint">Click a point, line or polygon to see its values; the switch Edit in the pop-up makes them fields. Drag moves the plan, the wheel zooms. The ? in the panel explains a group.</div><div class="keys">' +
+    [...document.querySelectorAll(".tgr .iconbtn")].map(b => { const m = /^(.*) \((.+)\)$/.exec(b.title); return row(m[2], m[1], b.innerHTML); }).join("") + KEYS.map(k => row(k[0], k[1])).join("") + "</div>" +
+    '<div class="btns"><button class="btn primary" id="mOk">OK</button></div>', "wide");
   $("mOk").onclick = closeModal;
 }
 $("helpBtn").onclick = showKeys;
 document.addEventListener("keydown", e => {
-  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName || ""), modalOn = $("veil").classList.contains("on");
+  if (!S) return;
+  const act0 = document.activeElement || {}, typing = /^(INPUT|TEXTAREA|SELECT)$/.test(act0.tagName || "") || act0.isContentEditable, modalOn = $("veil").classList.contains("on");
+  if (e.key === S.settings.meas_key && !typing && !modalOn && S.running && S.remote) {
+    e.preventDefault(); if (act0.blur) act0.blur(); if (!e.repeat) { if (S.stake) stakeMeasure(); else measureNow(); } return;
+  }
   if (e.key === "Escape") {
+    if (menuEl) { closeMenu(); return; }
     if (EDRAG) { EDRAG = null; cv.classList.remove("dragging"); draw(); return; }
+    if (STN.pick >= 0) { stPick(-1); return; }
     if (modalOn) { closeModal(); return; }
     if (M3.on && M3.fly) { flyMode(false); return; }
     if (EDIT && !popEl) { editOn(false); return; }
-    if (MEAS) { if (MEAS.pts.length && !MEAS.done) { MEAS = {pts: [], cur: MEAS.cur, done: false}; renderMeas(); draw(); } else measOn(false); return; }
+    if (PRN) { printBar(false); return; }
+    if (GRID) { gridEnd(); return; }
+    if (MEAS) { measOn(false); return; }
     closePop(); hideTip(); sel = null; pick = null; if (HL.size) { HL.clear(); renderLayerPanel(); } draw(); return;
   }
   if (typing || modalOn || e.altKey) return;
@@ -12671,12 +15315,12 @@ document.addEventListener("keydown", e => {
     FLY.keys.add(e.key.toLowerCase()); if (e.shiftKey) FLY.keys.add("shift"); flyKick(); return;
   }
   if (M3.on && M3.fly && e.key === "Shift") { FLY.keys.add("shift"); return; }
-  if (MEAS && e.key === "Enter") { MEAS.done = true; renderMeas(); draw(); return; }
-  if (MEAS && e.key === "Backspace") { e.preventDefault(); MEAS.pts.pop(); MEAS.done = false; renderMeas(); draw(); return; }
+  if (MEAS && e.key === "Enter") { e.preventDefault(); measEnd(); return; }
+  if (MEAS && e.key === "Backspace") { e.preventDefault(); measUndo(); return; }
   const k = e.key;
   const act = {"+": () => zoomAt(1.6, W / 2, H / 2), "=": () => zoomAt(1.6, W / 2, H / 2), "-": () => zoomAt(1 / 1.6, W / 2, H / 2),
-    f: () => $("zFit").click(), a: () => $("zAll").click(), m: () => measOn(!MEAS), "3": () => set3d(!M3.on), t: () => $("tableBtn").click(),
-    e: () => editOn(!EDIT), i: () => setTips(UI.tips === false), p: () => $("sideBtn").click(), h: () => { HL.clear(); renderLayerPanel(); draw(); }, "?": showKeys,
+    f: () => $("zFit").click(), a: zoomAll, v: viewPop, m: () => measOn(!MEAS), "3": () => set3d(!M3.on), t: () => $("tableBtn").click(),
+    e: () => editOn(!EDIT), i: () => { setTips(UI.tips === false); toast("Information on hover: " + (UI.tips ? "on" : "off")); }, p: () => $("sideBtn").click(), h: clearHL, "?": showKeys,
     l: () => { if (!UI.side) $("sideBtn").click(); setTab("layers"); saveView(); setTimeout(() => $("lyFilter").focus(), 50); }}[k.length === 1 ? k.toLowerCase() : k];
   if (act) { e.preventDefault(); act(); }
 });
